@@ -26,3 +26,6 @@ Thumbs.db
 
 # 临时调试文件
 LinuxBox/build_err.txt
+
+# 签名密钥不入库（本地保留于 LinuxBox/keystore 或 LinuxBox/dist/keystore-backup）
+LinuxBox/keystore/
