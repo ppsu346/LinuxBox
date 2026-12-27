@@ -55,18 +55,11 @@ public final class ProotBackend implements RuntimeBackend {
 
     @Override
     public boolean portOpen() {
-        Socket s = new Socket();
-        try {
-            s.connect(new InetSocketAddress("127.0.0.1", Config.VNC_PORT), 500);
-            return true;
-        } catch (Exception e) {
-            return false;
-        } finally {
-            try {
-                s.close();
-            } catch (Exception ignored) {
-            }
-        }
+        // 1.35.0：统一走 DesktopService 的 /proc/net/tcp 只读探测。
+        // 原来这里自己 connect 一次就关，RuntimeManager 启动阶段每 500ms 一次、心跳每 15s 一次，
+        // TigerVNC 会把它算作「未完成握手的失败连接」并拉黑 127.0.0.1，导致 VncClient
+        // 再也拿不到帧缓冲、启动卡片常驻、桌面全黑。
+        return DesktopService.portOpen();
     }
 
     @Override

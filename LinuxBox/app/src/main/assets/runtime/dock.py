@@ -302,6 +302,8 @@ class Dock(Gtk.Window):
         """GLib 低频定时器：只消费 X11 事件队列，无事件时零子进程。"""
         try:
             CORE.tracker_tick()
+            CORE.layout_tick()   # DS-013：档位变化广播 LAYOUT_CHANGED，不重启会话
+            CORE.action_tick()   # DS-014：消费宿主手势/快捷键动作请求
         except Exception:
             log("core tick fail", traceback.format_exc())
         return True
@@ -353,6 +355,11 @@ class Dock(Gtk.Window):
         # DS-010：Dock 第一个「应用」图标改为打开自研 Launchpad（界面与固定项不变）
         if app_id == "xfce4-appfinder":
             CORE.open_launchpad()
+            return
+        # DS-012：Dock「设置」齿轮改为打开 LinuxBox 控制中心；
+        # 控制中心模块降级时回退到原来的应用启动，保证入口永远不死。
+        if app_id in ("lb-settings", "xfce4-settings-manager") and CORE.control_center:
+            CORE.open_control_center()
             return
         dm = CORE.dock_manager
         wins = dm.windows_for(app_id) if dm else []

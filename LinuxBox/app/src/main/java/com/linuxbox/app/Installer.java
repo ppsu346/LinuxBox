@@ -2120,6 +2120,9 @@ public class Installer {
                     + "  [ -f /root/.Xauthority ] || : > /root/.Xauthority\n"
                     + "  Xvnc :1 -geometry \"$GEOM\" -depth 24 -dpi \"$DPI\" -rfbport "
                     + Config.VNC_PORT + " -localhost=1 -SecurityTypes None "
+                    // 1.35.0：VNC 只监听 127.0.0.1 且无认证，黑名单没有安全价值，
+                    // 反而会被高频端口探测 / 重连误触发，把本机拉黑后桌面画面永远出不来。
+                    + "-BlacklistThreshold=0 -BlacklistTimeout=0 "
                     + "-auth /root/.Xauthority -desktop \"LinuxBox\" "
                     + "</dev/null >/tmp/vnc.log 2>&1 &\n"
                     + "  sleep 4\n"

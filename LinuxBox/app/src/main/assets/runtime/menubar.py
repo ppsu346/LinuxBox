@@ -457,6 +457,10 @@ class MenuBar(Gtk.Window):
         ov = Gtk.MenuItem(label="窗口概览")
         ov.connect("activate", lambda *_: CORE.open_overview())
         m.append(ov)
+        # DS-012：LinuxBox 自有控制中心（独立于 XFCE 设置）
+        cc = Gtk.MenuItem(label="控制中心")
+        cc.connect("activate", lambda *_: CORE.open_control_center())
+        m.append(cc)
         m.append(Gtk.SeparatorMenuItem())
         for text, cmd in (("系统设置", ["xfce4-settings-manager"]),
                           ("软件商城", ["/root/store.sh", "synaptic"]),
@@ -616,6 +620,8 @@ class MenuBar(Gtk.Window):
     def _core_tick(self):
         try:
             CORE.tracker_tick()
+            CORE.layout_tick()   # DS-013：档位变化广播 LAYOUT_CHANGED，不重启会话
+            CORE.action_tick()   # DS-014：消费宿主手势/快捷键动作请求
         except Exception:
             log("core tick fail", traceback.format_exc())
         return True

@@ -96,6 +96,23 @@ class HostBridgeAdapter(object):
             self._log("hostbridge req fail", key)
             return False
 
+    def take_action(self):
+        """DS-014：取走宿主侧写来的动作请求（一次性信号文件），零子进程。
+
+        Android 侧手势/外接键盘识别出动作后写 <conf_dir>/action（纯文本动作名），
+        App 侧轮询通道的对称实现；读后立即删除，避免重复执行。文件有大小上界，
+        动作名是否合法由 ShortcutManager.execute 的白名单判定。
+        """
+        p = os.path.join(self.conf_dir, "action")
+        body = self._safe_read(p, 256).strip()
+        if not body:
+            return None
+        try:
+            os.remove(p)
+        except Exception:
+            pass
+        return body.split()[0][:64]
+
     def display_info(self):
         """读 start-desktop.sh 落下的 dpi / geom / system / gdk-scale（只读）。"""
         out = {}

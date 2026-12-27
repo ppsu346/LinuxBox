@@ -22,8 +22,53 @@ public final class DesktopService {
     private DesktopService() {
     }
 
-    /** 5901 上有没有活的 VNC 服务 */
+    /**
+     * 5901 上有没有活的 VNC 服务（只读 /proc/net/tcp，不建立任何 TCP 连接）。
+     *
+     * 1.35.0：原来用 Socket.connect() 连上就关，TigerVNC 会把「连上但没完成 RFB 握手」
+     * 记为一次失败连接；健康检查每 15s 一次、启动阶段 waitPort 每 500ms 一次，
+     * 累计到 BlacklistThreshold 就把 127.0.0.1 拉黑（默认一小时）。之后 VncClient 再也
+     * 连不上，帧缓冲永远是空的，waitPainted 判定不了「首帧已画」，启动卡片常驻、画面全黑。
+     * 改成查内核 LISTEN 表后，探测零连接、不触发黑名单；waitPort 也跟着不再有 500ms 超时开销。
+     */
     public static boolean portOpen() {
+        final String hexPort = Integer.toHexString(Config.VNC_PORT).toUpperCase();
+        boolean readable = false;
+        for (String path : new String[]{"/proc/net/tcp", "/proc/net/tcp6"}) {
+            java.io.BufferedReader r = null;
+            try {
+                r = new java.io.BufferedReader(new java.io.FileReader(path), 1024);
+                r.readLine(); // 表头
+                String line;
+                while ((line = r.readLine()) != null) {
+                    String[] f = line.trim().split("\\s+");
+                    if (f.length < 4) {
+                        continue;
+                    }
+                    int colon = f[1].lastIndexOf(':');
+                    if (colon < 0 || !hexPort.equalsIgnoreCase(f[1].substring(colon + 1))) {
+                        continue;
+                    }
+                    if ("0A".equalsIgnoreCase(f[3])) { // TCP_LISTEN
+                        return true;
+                    }
+                }
+                readable = true;
+            } catch (Exception ignored) {
+                // 某些 ROM 会限制 /proc/net，交给下面的兜底
+            } finally {
+                if (r != null) {
+                    try {
+                        r.close();
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        }
+        if (readable) {
+            return false; // 表读到了但没监听，不需要再连一次
+        }
+        // 兜底：/proc/net 完全不可读时才退回连接探测（仅一次，不参与高频巡检）
         Socket s = new Socket();
         try {
             s.connect(new InetSocketAddress("127.0.0.1", Config.VNC_PORT), 500);

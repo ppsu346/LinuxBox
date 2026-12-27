@@ -49,6 +49,7 @@ DEFAULTS = {
     },
     "shortcuts": {
         "schema_version": SCHEMA_VERSION,
+        "gestures": True,            # DS-014：触控手势总开关（关闭后不消费任何动作）
         "bindings": {
             "Super": "launcher",
             "Super+space": "search",

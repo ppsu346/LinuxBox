@@ -19,7 +19,7 @@ from gi.repository import Gtk, Gdk, GLib  # noqa: E402
 
 from lds.core import get_core  # noqa: E402
 from lds import eventbus as lds_ev  # noqa: E402
-from lds_ui_common import make_px, icon_image, write_pid, remove_pid  # noqa: E402
+from lds_ui_common import make_px, icon_image, write_pid, remove_pid, show_fullscreen  # noqa: E402
 
 CORE = get_core()
 CONF_DIR = os.path.expanduser("~/.config/linuxbox")
@@ -41,7 +41,7 @@ def log(*a):
 
 
 CSS = ("""
-window#overview { background-color: rgba(14,16,22,0.95); }
+window#overview { background-color: #0E1016; }
 label.title { color: #FFFFFF; font-size: %dpx; font-weight: bold; }
 label.sub { color: rgba(255,255,255,0.62); font-size: %dpx; }
 label.wstitle { color: rgba(248,136,37,0.95); font-size: %dpx; }
@@ -83,9 +83,7 @@ class Overview(Gtk.Window):
         self.set_skip_taskbar_hint(True)
         self.set_skip_pager_hint(True)
         screen = self.get_screen()
-        vis = screen.get_rgba_visual()
-        if vis is not None:
-            self.set_visual(vis)
+        # 1.35.0：不用 RGBA visual，统一由 show_fullscreen() 不透明显示（见 lds_ui_common）。
         prov = Gtk.CssProvider()
         prov.load_from_data(CSS)
         Gtk.StyleContext.add_provider_for_screen(
@@ -131,7 +129,9 @@ class Overview(Gtk.Window):
         self.flow = Gtk.FlowBox()
         self.flow.set_selection_mode(Gtk.SelectionMode.NONE)
         self.flow.set_homogeneous(True)
-        self.flow.set_max_children_per_line(4)
+        cols = (CORE.layout_params().get("card_cols", 4)
+                if CORE.layout_params() else 4)
+        self.flow.set_max_children_per_line(max(2, cols))
         self.flow.set_min_children_per_line(2)
         self.flow.set_row_spacing(px(12))
         self.flow.set_column_spacing(px(12))
@@ -312,7 +312,7 @@ def main():
     try:
         write_pid(CONF_DIR, PANEL_NAME)
         win = Overview()
-        win.show_all()
+        show_fullscreen(win, PANEL_NAME)
         Gtk.main()
     except Exception:
         log("FATAL", traceback.format_exc())

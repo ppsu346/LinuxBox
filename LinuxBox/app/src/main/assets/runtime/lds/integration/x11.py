@@ -369,6 +369,18 @@ class X11Adapter(object):
             self._log("set_current_desktop fail", traceback.format_exc())
             return False
 
+    def set_showing_desktop(self, show=True):
+        """DS-014：_NET_SHOWING_DESKTOP ClientMessage（同 wmctrl -k on），仍由 xfwm4 执行。"""
+        if not self.ok:
+            return False
+        try:
+            self._send(self.root, "_NET_SHOWING_DESKTOP", 1 if show else 0,
+                       CLIENT_EVENT_MASK)
+            return True
+        except Exception:
+            self._log("set_showing_desktop fail", traceback.format_exc())
+            return False
+
     def activate(self, win):
         if not self.ok:
             return False

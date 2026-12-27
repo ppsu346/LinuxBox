@@ -1053,13 +1053,14 @@ public final class Config {
             "__init__.py", "eventbus.py", "config.py", "core.py",
             "appregistry.py", "launcher.py", "status.py", "selftest.py",
             "windowtracker.py", "workspaces.py", "dockmanager.py",
+            "controlcenter.py", "layout.py", "shortcuts.py",
             "integration/__init__.py", "integration/linuxcmd.py", "integration/x11.py",
             "integration/hostbridge.py", "integration/distro.py", "integration/xfce.py",
     };
 
-    /** DS-010/011：按需启动的 LDS UI 进程（与 dock.py / menubar.py 同目录，非 lds 包） */
+    /** DS-010/011/012：按需启动的 LDS UI 进程（与 dock.py / menubar.py 同目录，非 lds 包） */
     public static final String[] DESKTOP_SHELL_UI_ASSETS = {
-            "launchpad.py", "overview.py", "lds_ui_common.py",
+            "launchpad.py", "overview.py", "controlcenter.py", "lds_ui_common.py",
     };
 
     /** 离线版 APK 内置的系统镜像资产路径（在线版没有这个文件） */

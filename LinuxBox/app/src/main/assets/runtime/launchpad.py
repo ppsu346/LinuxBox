@@ -20,7 +20,7 @@ from gi.repository import Gtk, Gdk, GLib  # noqa: E402
 from lds.core import get_core, UI_SCRIPTS  # noqa: E402
 from lds import eventbus as lds_ev  # noqa: E402
 from lds.appregistry import category_of  # noqa: E402
-from lds_ui_common import make_px, icon_image, write_pid, remove_pid  # noqa: E402
+from lds_ui_common import make_px, icon_image, write_pid, remove_pid, show_fullscreen  # noqa: E402
 
 CORE = get_core()
 CONF_DIR = os.path.expanduser("~/.config/linuxbox")
@@ -41,7 +41,7 @@ def log(*a):
 
 
 CSS = ("""
-window#launchpad { background-color: rgba(14,16,22,0.95); }
+window#launchpad { background-color: #0E1016; }
 entry.search {
   background-color: rgba(255,255,255,0.10); color: #FFFFFF;
   border: 1px solid rgba(255,255,255,0.18); border-radius: %dpx;
@@ -88,9 +88,9 @@ class Launchpad(Gtk.Window):
         self.set_skip_pager_hint(True)
         self.set_accept_focus(True)
         screen = self.get_screen()
-        vis = screen.get_rgba_visual()
-        if vis is not None:
-            self.set_visual(vis)
+        # 1.35.0：不再 set_visual(rgba_visual) —— Xvnc 24bit + xcompmgr 下
+        # ARGB 半透明窗口可能不进 VNC 帧缓冲（进程活着但窗口看不见）。
+        # 统一由 lds_ui_common.show_fullscreen() 用不透明背景 + fullscreen() 显示。
         prov = Gtk.CssProvider()
         prov.load_from_data(CSS)
         Gtk.StyleContext.add_provider_for_screen(
@@ -129,8 +129,10 @@ class Launchpad(Gtk.Window):
         self.flow = Gtk.FlowBox()
         self.flow.set_selection_mode(Gtk.SelectionMode.NONE)
         self.flow.set_homogeneous(True)
-        self.flow.set_max_children_per_line(6)
-        self.flow.set_min_children_per_line(4)
+        cols = (CORE.layout_params().get("grid_cols", 6)
+                if CORE.layout_params() else 6)
+        self.flow.set_max_children_per_line(max(2, cols))
+        self.flow.set_min_children_per_line(max(2, cols - 2))
         self.flow.set_row_spacing(px(10))
         self.flow.set_column_spacing(px(10))
         scroll = Gtk.ScrolledWindow()
@@ -145,7 +147,6 @@ class Launchpad(Gtk.Window):
 
         self.connect("key-press-event", self._on_key)
         self.connect("destroy", self._on_destroy)
-        self.connect("realize", lambda *_: GLib.idle_add(self._place))
         self._rebuild()
         log("launchpad start", "apps=", len(CORE.app_registry.apps()))
 
@@ -356,7 +357,7 @@ def main():
     try:
         write_pid(CONF_DIR, PANEL_NAME)
         win = Launchpad()
-        win.show_all()
+        show_fullscreen(win, PANEL_NAME)
         Gtk.main()
     except Exception:
         log("FATAL", traceback.format_exc())

@@ -28,6 +28,10 @@ from .windowtracker import WindowTracker
 from .workspaces import WorkspaceManager
 from .dockmanager import DockManager
 from .core import UI_SCRIPTS
+from .controlcenter import ControlCenter, WRITABLE, SECTIONS
+from .layout import ResponsiveLayout, classify, PRESETS
+from .shortcuts import (ShortcutManager, ACTIONS, GESTURES, XFCE_CONFLICTS,
+                        DEFAULT_BINDINGS)
 
 PASS = []
 FAIL = []
@@ -396,7 +400,7 @@ def test_ui_actions(d):
     from . import core as core_mod
     core_mod._instance = None
     c = core_mod.get_core(conf_dir=d)
-    check("ui/scripts map", sorted(UI_SCRIPTS.keys()) == ["launchpad", "overview"])
+    check("ui/scripts map", sorted(UI_SCRIPTS.keys()) == ["controlcenter", "launchpad", "overview"])
     eq("ui/missing script", c.open_ui("not-a-ui"), None)
     eq("ui/missing asset", c.open_ui("launchpad"), None)   # 临时目录里还没有脚本
     script = os.path.join(d, UI_SCRIPTS["launchpad"])
@@ -437,6 +441,198 @@ def test_ui_actions(d):
     finally:
         c.launcher.launch_argv = original
         c.shutdown()
+
+
+def test_shortcuts(d):
+    """DS-014：动作白名单、绑定自定义、手势开关、冲突报告与 Core 能力映射。"""
+    from .config import DesktopConfig
+    sd = os.path.join(d, "shortcuts")
+    cfg = DesktopConfig(sd)
+
+    class FakeX11(object):
+        ok = True
+
+        def set_showing_desktop(self, show=True):
+            return True
+
+    class FakeHB(object):
+        def __init__(self):
+            self.calls = []
+
+        def request(self, key):
+            self.calls.append(key)
+            return True
+
+    class FakeWS(object):
+        def state(self):
+            return {"current": 1, "count": 4}
+
+        def switch(self, i):
+            return True
+
+    class FakeCore(object):
+        def __init__(self):
+            self.config = cfg
+            self.events = ev.EventBus()
+            self.x11 = FakeX11()
+            self.host_bridge = FakeHB()
+            self.workspaces = FakeWS()
+            self.calls = []
+
+        def open_launchpad(self):
+            self.calls.append("launchpad")
+            return "ok"
+
+        def open_overview(self):
+            self.calls.append("overview")
+            return "ok"
+
+        def open_control_center(self):
+            self.calls.append("control-center")
+            return "ok"
+
+        def launch(self, app_id):
+            self.calls.append("launch:" + app_id)
+            return LaunchResult(ok=True, pid=1)
+
+        def layout_tick(self):
+            self.calls.append("layout")
+            return False
+
+    core = FakeCore()
+    sm = ShortcutManager(core)
+    eq("shortcuts/default bindings", sm.bindings(), DEFAULT_BINDINGS)
+    eq("shortcuts/gestures on by default", sm.gestures_enabled(), True)
+    eq("shortcuts/resolve Super", sm.resolve("Super"), "launcher")
+    check("shortcuts/conflicts", "Alt+Tab" in sm.conflicts()
+          and sm.conflicts()["Alt+Tab"] == XFCE_CONFLICTS["Alt+Tab"])
+    eq("shortcuts/set binding", sm.set_binding("Ctrl+Alt+g", "overview").get("ok"), True)
+    eq("shortcuts/binding persisted", cfg.get("shortcuts", "bindings")["Ctrl+Alt+g"], "overview")
+    eq("shortcuts/reject bad action", sm.set_binding("Super+x", "rm -rf /").get("ok"), False)
+    eq("shortcuts/reject empty combo", sm.set_binding("", "launcher").get("ok"), False)
+    eq("shortcuts/handle key", sm.handle_key("Super+comma"), True)
+    check("shortcuts/key -> control-center", "control-center" in core.calls)
+    eq("shortcuts/handle gesture", sm.handle_gesture("three-up"), True)
+    check("shortcuts/gesture -> overview", "overview" in core.calls)
+    eq("shortcuts/gesture next workspace", sm.handle_gesture("three-right"), True)
+    eq("shortcuts/unknown gesture", sm.handle_gesture("nine-finger"), False)
+    eq("shortcuts/unknown action", sm.execute("not-an-action"), False)
+    cfg.set("shortcuts", "gestures", False)
+    eq("shortcuts/gestures off", sm.gestures_enabled(), False)
+    eq("shortcuts/gesture ignored when off", sm.handle_gesture("three-up"), False)
+    eq("shortcuts/request gesture panel", sm.request_gesture_panel(), True)
+    check("shortcuts/bridge key", core.host_bridge.calls == ["gesture"])
+    # DS-014 宿主动作请求通道（Android 侧手势/快捷键写 <conf_dir>/action）
+    from .integration.hostbridge import HostBridgeAdapter
+    hb = HostBridgeAdapter(sd)
+    ap = os.path.join(sd, "action")
+    eq("shortcuts/no action", hb.take_action(), None)
+    write(ap, "overview\n")
+    eq("shortcuts/take action", hb.take_action(), "overview")
+    check("shortcuts/action consumed", not os.path.isfile(ap))
+    write(ap, "x" * 4096)
+    eq("shortcuts/oversize action ignored", hb.take_action(), None)
+    eq("shortcuts/host source exec", sm.execute("overview", source="host"), True)
+    diag = sm.diagnostics()
+    check("shortcuts/diagnostics", diag.get("actions") == len(ACTIONS)
+          and diag.get("gestures") == GESTURES and diag.get("executed") >= 3)
+
+
+def test_layout(d):
+    """DS-013：三档布局判定、geom/dpi 感知与 LAYOUT_CHANGED 广播（零 shell）。"""
+    ld = os.path.join(d, "layout")
+    os.makedirs(ld, exist_ok=True)
+    write(os.path.join(ld, "geom"), "2560x1600")
+    write(os.path.join(ld, "dpi"), "128")
+
+    class FakeCore(object):
+        conf_dir = ld
+        config = None
+        events = ev.EventBus()
+
+    core = FakeCore()
+    seen = []
+    core.events.subscribe(ev.LAYOUT_CHANGED, lambda name, **kw: seen.append(kw))
+    eq("layout/classify wide", classify(2560, 1600, "auto"), ("wide", False))
+    eq("layout/classify standard", classify(1280, 800, "auto"), ("standard", False))
+    eq("layout/classify portrait", classify(1200, 2000, "auto"), ("portrait", True))
+    eq("layout/override portrait", classify(2560, 1600, "portrait")[0], "portrait")
+    eq("layout/override landscape", classify(1200, 2000, "landscape")[1], False)
+    lay = ResponsiveLayout(core)
+    eq("layout/initial tier", lay.tier, "wide")
+    eq("layout/initial geom", (lay.width, lay.height, lay.dpi), (2560, 1600, 128))
+    p = lay.params()
+    check("layout/params keys", all(k in p for k in
+                                   ("tier", "grid_cols", "card_cols", "dock_icon",
+                                    "touch_min_px", "safe_top", "geometry")))
+    eq("layout/wide preset", p["grid_cols"], PRESETS["wide"]["grid_cols"])
+    eq("layout/no change on tick", lay.tick(), False)
+    write(os.path.join(ld, "geom"), "1200x2000")
+    eq("layout/rotation detected", lay.tick(), True)
+    eq("layout/portrait tier", lay.tier, "portrait")
+    eq("layout/portrait flag", lay.portrait, True)
+    check("layout/event published", len(seen) == 1, "events=%d" % len(seen))
+    eq("layout/event tier", seen[0].get("tier"), "portrait")
+    eq("layout/touch min scaled", lay.params()["touch_min_px"],
+       int(PRESETS["portrait"]["touch_min"] * lay.scale))
+    st = lay.state()
+    check("layout/state", st.get("tier") == "portrait" and st.get("changes") >= 1)
+
+
+def test_control_center(d):
+    """DS-012：设置模型白名单、类型校验、事件广播与 XFCE 适配层边界。"""
+    from .config import DesktopConfig
+    ccd = os.path.join(d, "cc")
+    cfg = DesktopConfig(ccd)
+
+    class FakeCore(object):
+        def __init__(self):
+            self.config = cfg
+            self.events = ev.EventBus()
+            self.status_provider = None
+            self.host_bridge = None
+            self.xfce = None
+            self.distro = None
+            self.app_registry = None
+            self.version = __version__
+            self.schema_version = SCHEMA_VERSION
+            self.modules = {}
+
+    core = FakeCore()
+    seen = []
+    core.events.subscribe(ev.CONFIG_CHANGED,
+                             lambda name, **kw: seen.append(kw))
+    cc = ControlCenter(core)
+    eq("cc/sections", len(cc.sections()), len(SECTIONS))
+    eq("cc/writable count", len(WRITABLE), 9)
+    check("cc/items appearance", all("key" in it and "writable" in it
+                                     for it in cc.items("appearance")))
+    check("cc/read-only info", isinstance(cc.info("about"), dict))
+    eq("cc/set bool", cc.set("appearance", "dark", False).get("ok"), True)
+    eq("cc/bool persisted", cfg.get("appearance", "dark"), False)
+    eq("cc/set int", cc.set("dock", "icon_size", 56).get("ok"), True)
+    eq("cc/int persisted", cfg.get("dock", "icon_size"), 56)
+    eq("cc/set choice", cc.set("desktop", "layout", "portrait").get("ok"), True)
+    check("cc/events published", len(seen) >= 3, "events=%d" % len(seen))
+    eq("cc/reject unknown key", cc.set("appearance", "no_such_key", 1).get("ok"), False)
+    eq("cc/reject read-only section", cc.set("linux", "distro", "x").get("ok"), False)
+    eq("cc/reject bad choice", cc.set("desktop", "layout", "bogus").get("ok"), False)
+    eq("cc/reject out of range", cc.set("dock", "icon_size", 9999).get("ok"), False)
+    eq("cc/coerce bool string", cc.set("dock", "autohide", "true").get("ok"), True)
+    eq("cc/bool string persisted", cfg.get("dock", "autohide"), True)
+    eq("cc/xfce degraded", cc.apply_xfce("xfwm4", "x", 1).get("reason"),
+       "xfce-adapter-degraded")
+
+    class FakeXfce(object):
+        def strategy(self):
+            return {"keep": ["xfwm4"]}
+
+    core.xfce = FakeXfce()
+    r = cc.apply_xfce("xfwm4", "x", 1)
+    eq("cc/xfce deferred", r.get("reason"), "deferred")
+    check("cc/xfce strategy", r.get("strategy", {}).get("keep") == ["xfwm4"])
+    diag = cc.diagnostics()
+    check("cc/diagnostics", diag.get("xfce_deferred") and diag.get("writable") == len(WRITABLE))
 
 
 def test_launchpad_logic(d, apps_dir):
@@ -485,6 +681,9 @@ def main():
         test_dockmanager(d)
         test_workspaces(d)
         test_ui_actions(d)
+        test_control_center(d)
+        test_layout(d)
+        test_shortcuts(d)
         test_launchpad_logic(d, apps_dir)
         # 真机：LDS_SELFTEST_REAL=1 时对真实 .desktop 索引做只读验证（不启动进程）
         if os.environ.get("LDS_SELFTEST_REAL") == "1":
@@ -543,6 +742,14 @@ def main():
                 check("real/dock manager", bool(dm) and dm.subscriptions == len(dm.SUBSCRIBED),
                       dm.subscriptions if dm else 0)
                 check("real/workspaces", bool(wm) and int(wm.state().get("count") or 1) >= 1)
+                check("real/control center", bool(getattr(real, "control_center", None))
+                      and len(real.control_center.sections()) == 9)
+                check("real/layout", bool(getattr(real, "layout", None))
+                      and real.layout.state().get("tier") in ("wide", "standard", "portrait"))
+                check("real/shortcuts", bool(getattr(real, "shortcuts", None))
+                      and len(real.shortcuts.bindings()) >= 7)
+                check("real/ui compile incl controlcenter",
+                      compiled.get("controlcenter") == "ok", str(compiled))
             else:
                 skip_note = "REAL: 无 .desktop 目录，跳过真实索引检查（非容器环境）\n"
                 diag["real_index_check"] = "skipped: no /usr/share/applications"

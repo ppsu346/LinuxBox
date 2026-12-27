@@ -149,7 +149,34 @@ def remove_pid(conf_dir, name):
     try:
         p = pid_path(conf_dir, name)
         with open(p, "r", encoding="utf-8") as f:
-            if int(f.read().strip()) == os.getpid():
-                os.remove(p)
+            parts = f.read().strip().split()
+        # 1.35.0：write_pid 写的是 "<pid> <epoch>"，旧的 int() 读法必然抛异常，
+        # 导致面板退出后 pid 文件一直残留（靠 /proc 校验自愈但不干净）。
+        if parts and int(parts[0]) == os.getpid():
+            os.remove(p)
     except Exception:
         pass
+
+
+def show_fullscreen(win, name="panel"):
+    """统一 LDS 全屏面板的窗口属性与显示动作（DS-012）。
+
+    真机（Xvnc 24bit + xcompmgr）不要用 set_visual(rgba_visual)：ARGB 半透明窗口
+    有概率不被合成进 VNC 帧缓冲，表现为「进程活着、窗口看不见」。这里改用
+    fullscreen() + 不透明背景，并在 show_all 后 present() 强制置前。
+    """
+    win.set_name(name)
+    win.set_decorated(False)
+    win.set_keep_above(True)
+    win.set_skip_taskbar_hint(True)
+    win.set_skip_pager_hint(True)
+    win.set_accept_focus(True)
+    prov = Gtk.CssProvider()
+    prov.load_from_data((
+        "window#" + name + " { background-color: #0E1016; }\n"
+        "label { color: #F6F7F9; }\n").encode("utf-8"))
+    Gtk.StyleContext.add_provider_for_screen(
+        win.get_screen(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+    win.fullscreen()
+    win.show_all()
+    win.present()

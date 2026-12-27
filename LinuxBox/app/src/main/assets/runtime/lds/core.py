@@ -25,11 +25,16 @@ from .status import StatusProvider
 from .windowtracker import WindowTracker
 from .workspaces import WorkspaceManager
 from .dockmanager import DockManager
+from .controlcenter import ControlCenter
 
 _instance = None
 
-# DS-010/011：按需启动的 LDS UI 进程（由 Integration 层 spawn，UI 不自己执行命令）
-UI_SCRIPTS = {"launchpad": "launchpad.py", "overview": "overview.py"}
+# DS-010/011/012：按需启动的 LDS UI 进程（由 Integration 层 spawn，UI 不自己执行命令）
+UI_SCRIPTS = {"launchpad": "launchpad.py", "overview": "overview.py",
+              "controlcenter": "controlcenter.py"}
+UI_EVENTS = {"launchpad": ev.UI_OPEN_LAUNCHPAD,
+             "overview": ev.UI_OPEN_OVERVIEW,
+             "controlcenter": ev.UI_OPEN_CONTROL_CENTER}
 
 
 def shell_log(conf_dir=None):
@@ -72,6 +77,9 @@ class DesktopShellCore(object):
         self.tracker = None
         self.workspaces = None
         self.dock_manager = None
+        self.control_center = None
+        self.layout = None          # DS-013 ResponsiveLayout
+        self.shortcuts = None       # DS-014 ShortcutManager
         self._ui_last_open = {}
 
     def _module(self, name, factory):
@@ -111,6 +119,20 @@ class DesktopShellCore(object):
             "workspaces", lambda: WorkspaceManager(self.tracker, self.x11,
                                                    self.events, self.log))
         self.dock_manager = self._module("dock_manager", lambda: DockManager(self, self.log))
+        # DS-012：控制中心设置模型（只写 LDS 配置，XFCE 底层由适配层管理）
+        self.control_center = self._module("control_center",
+                                          lambda: ControlCenter(self, self.log))
+        # DS-013 / DS-014：延迟装配，模块缺失时 Core 仍带 degraded 继续跑
+        try:
+            from .layout import ResponsiveLayout
+            self.layout = self._module("layout", lambda: ResponsiveLayout(self, self.log))
+        except Exception as e:
+            self.log("module optional layout", type(e).__name__)
+        try:
+            from .shortcuts import ShortcutManager
+            self.shortcuts = self._module("shortcuts", lambda: ShortcutManager(self, self.log))
+        except Exception as e:
+            self.log("module optional shortcuts", type(e).__name__)
         if self.tracker:
             self.tracker.start()
         self.initialized = True
@@ -139,6 +161,25 @@ class DesktopShellCore(object):
 
     def tracker_windows(self):
         return self.tracker.windows if self.tracker else []
+
+    def layout_tick(self):
+        """DS-013：UI 定时调用，只读 geom/dpi 两个小文件；变化才发 LAYOUT_CHANGED。"""
+        return self.layout.tick() if self.layout else False
+
+    def layout_params(self):
+        return self.layout.params() if self.layout else {}
+
+    def action_tick(self):
+        """DS-014：消费宿主侧动作请求（手势/快捷键），只走 ShortcutManager 白名单。"""
+        if not self.host_bridge or not self.shortcuts:
+            return False
+        try:
+            action = self.host_bridge.take_action()
+            if not action:
+                return False
+            return self.shortcuts.execute(action, source="host")
+        except Exception:
+            return False
 
     def dock_state(self):
         return self.dock_manager.snapshot() if self.dock_manager else {}
@@ -196,9 +237,8 @@ class DesktopShellCore(object):
                     f.write("%d %.0f" % (r.pid, now))
             except Exception:
                 pass
-            self.events.publish(
-                ev.UI_OPEN_LAUNCHPAD if name == "launchpad" else ev.UI_OPEN_OVERVIEW,
-                pid=r.pid, argv=[py or "python3", path])
+            self.events.publish(UI_EVENTS.get(name, ev.UI_OPEN_OVERVIEW),
+                                pid=r.pid, argv=[py or "python3", path])
             self.log("open_ui", name, "pid=", r.pid)
         return r
 
@@ -207,6 +247,9 @@ class DesktopShellCore(object):
 
     def open_overview(self):
         return self.open_ui("overview")
+
+    def open_control_center(self):
+        return self.open_ui("controlcenter")
 
     def launch(self, app_id, uris=None):
         if self.launcher is None:
@@ -268,6 +311,18 @@ class DesktopShellCore(object):
             d["dock_manager"] = self.dock_manager.diagnostics() if self.dock_manager else {}
         except Exception as e:
             d["dock_manager"] = {"error": str(e)}
+        try:
+            d["control_center"] = self.control_center.diagnostics() if self.control_center else {}
+        except Exception as e:
+            d["control_center"] = {"error": str(e)}
+        try:
+            d["layout"] = self.layout.state() if self.layout else {}
+        except Exception as e:
+            d["layout"] = {"error": str(e)}
+        try:
+            d["shortcuts"] = self.shortcuts.diagnostics() if self.shortcuts else {}
+        except Exception as e:
+            d["shortcuts"] = {"error": str(e)}
         try:
             d["eventbus"] = {"published": self.events.published,
                              "subscribers": self.events.subscribers(),
