@@ -16,14 +16,44 @@ import java.io.File;
 abstract class BaseDistroAdapter implements DistroAdapter {
 
     protected final OsFlavor flavor;
+    /** 1.35.0（INS-003）：六项统一元数据，由具体适配器声明 */
+    protected final DistroProfile profile;
 
-    BaseDistroAdapter(OsFlavor flavor) {
+    BaseDistroAdapter(OsFlavor flavor, DistroProfile profile) {
         this.flavor = flavor;
+        this.profile = profile;
     }
 
     @Override
     public String flavorId() {
         return flavor.id;
+    }
+
+    @Override
+    public DistroProfile profile() {
+        return profile;
+    }
+
+    @Override
+    public String desktopLaunchCommand() {
+        return profile.desktopLaunchCommand;
+    }
+
+    /**
+     * 1.35.0（INS-003）：所有发行版共用同一套有序初始化流程，差异只来自 profile。
+     * 这里只产出可读步骤文本，不修改任何文件；实际写入由 Installer 与 prepareDesktop 完成。
+     */
+    @Override
+    public String initFlow(Context c) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("初始化流程[").append(flavor.id).append("]：");
+        sb.append("runtime(释放 proot/内置运行时) → ");
+        sb.append("image(准备 ").append(flavor.baseFile).append(") → ");
+        sb.append("sources(").append(profile.sourcesConfig).append(" ← ").append(profile.sourcesMirror).append(") → ");
+        sb.append("user(").append(profile.userAndPermissionInit).append(") → ");
+        sb.append("desktop(").append(profile.desktopLaunchCommand).append(") → ");
+        sb.append("verify(").append(profile.packageManagerDetection).append(" + ").append(profile.healthCheckEntry).append(")");
+        return sb.toString();
     }
 
     @Override

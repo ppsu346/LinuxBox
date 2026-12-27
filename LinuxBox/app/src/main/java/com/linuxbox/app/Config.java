@@ -1044,6 +1044,18 @@ public final class Config {
     /** 内置运行时文件（assets/runtime 下） */
     public static final String[] RUNTIME_FILES = {"proot", "proot-loader", "libtalloc.so.2", "libandroid-shmem.so"};
 
+    /**
+     * DS-001～DS-007：LinuxBox Desktop Shell 的 Python 包（Desktop Core + Integration Layer）。
+     * 由 Installer.ensureDock 随 App 升级铺进三套 rootfs 的 /root/.config/linuxbox/lds/，
+     * 与 dock.py / menubar.py 同目录，startdock.sh 通过 PYTHONPATH 加载。
+     */
+    public static final String[] DESKTOP_SHELL_ASSETS = {
+            "__init__.py", "eventbus.py", "config.py", "core.py",
+            "appregistry.py", "launcher.py", "status.py", "selftest.py",
+            "integration/__init__.py", "integration/linuxcmd.py", "integration/x11.py",
+            "integration/hostbridge.py", "integration/distro.py", "integration/xfce.py",
+    };
+
     /** 离线版 APK 内置的系统镜像资产路径（在线版没有这个文件） */
     public static final String OFFLINE_ASSET = "runtime/ubuntu-base.tar.gz";
 }

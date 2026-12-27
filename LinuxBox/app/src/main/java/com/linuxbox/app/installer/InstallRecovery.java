@@ -2,12 +2,16 @@ package com.linuxbox.app.installer;
 
 import android.content.Context;
 
+import com.linuxbox.app.Config;
 import com.linuxbox.app.OsFlavor;
 import com.linuxbox.app.runtime.RuntimeLog;
 
+import java.io.File;
 import java.text.SimpleDateFormat;
 import java.util.Date;
+import java.util.LinkedHashSet;
 import java.util.Locale;
+import java.util.Set;
 
 /**
  * 1.34.0（P2 / IN-003、IN-006）：安装中断识别与安全恢复。
@@ -43,6 +47,10 @@ public final class InstallRecovery {
         public String summary = "";
         /** 建议的恢复策略（日志用） */
         public String plan = "";
+        /** 1.35.0（INS-002）：最后开始但未完成的阶段（强杀后可判断中断点） */
+        public String interruptedStage = "";
+        /** 1.35.0（INS-002）：Journal 记录的发行版（恢复时优先于首页选择） */
+        public String journalFlavor = "";
     }
 
     private InstallRecovery() {
@@ -57,6 +65,9 @@ public final class InstallRecovery {
             p.state = State.NONE;
             return p;
         }
+        p.journalFlavor = s.flavorId;
+        // 1.35.0（INS-002）：以阶段轨迹为准判断中断点，而不是只看 Journal 的当前阶段
+        p.interruptedStage = InstallStageLog.interruptedStage(c, s.session);
         if (s.stage == InstallStage.DONE) {
             p.state = State.DONE;
             p.summary = "上次安装（" + s.flavorId + "）正常完成于 " + fmt(s.updatedAt);
@@ -71,11 +82,58 @@ public final class InstallRecovery {
             return p;
         }
         p.state = State.INTERRUPTED;
-        p.summary = "上次安装（" + s.flavorId + "）在「" + s.stage.label + "」阶段中断于 " + fmt(s.updatedAt)
+        String stageName = p.interruptedStage.isEmpty() ? s.stage.label
+                : InstallStage.labelOf(p.interruptedStage);
+        p.summary = "上次安装（" + s.flavorId + "）在「" + stageName + "」阶段中断于 " + fmt(s.updatedAt)
                 + (s.tx.isEmpty() ? "" : "，事务=" + s.tx)
-                + (s.note.isEmpty() ? "" : "（" + s.note + "）");
+                + (s.note.isEmpty() ? "" : "（" + s.note + "）")
+                + "，阶段轨迹：" + InstallStageLog.describe(c, s.session);
         p.plan = planFor(c, s, target);
         return p;
+    }
+
+    /**
+     * 1.35.0（INS-002）：上次安装中断时，恢复必须以 Journal 记录的发行版为准，
+     * 而不是首页当前选择。正常完成 / 明确失败且无残留事务时返回 null（沿用用户选择）。
+     */
+    public static OsFlavor recoveryFlavor(Context c) {
+        Pending p = inspect(c, null);
+        if (p.state != State.INTERRUPTED || p.journal == null || p.journalFlavor.isEmpty()) {
+            return null;
+        }
+        OsFlavor f = OsFlavor.byId(p.journalFlavor);
+        if (f == null) {
+            return null;
+        }
+        // 有未完成事务或确有中断阶段，才强制按 Journal 恢复
+        boolean needsRecovery = !p.journal.tx.isEmpty() || !p.interruptedStage.isEmpty();
+        return needsRecovery ? f : null;
+    }
+
+    /**
+     * 1.35.0（INS-002）：列出「安全完成、无需重复执行」的阶段。
+     * 只承认 PREPARE（proot 运行时已释放）与 DOWNLOAD（镜像完整）两类可验证产物；
+     * EXTRACT / CONFIGURE / VERIFY 属于安装事务，事务未提交一律重做，绝不凭记录跳过。
+     */
+    public static Set<String> skippableStages(Context c, OsFlavor flavor) {
+        Set<String> out = new LinkedHashSet<>();
+        InstallJournal.Snapshot s = InstallJournal.read(c);
+        if (s == null) {
+            return out;
+        }
+        Set<String> done = InstallStageLog.completed(c, s.session);
+        File proot = new File(Config.runtimeDir(c), "proot");
+        if (done.contains(InstallStage.PREPARE.id) && proot.exists()) {
+            out.add(InstallStage.PREPARE.id);
+        }
+        OsFlavor f = flavor != null ? flavor : OsFlavor.byId(s.flavorId);
+        if (f != null && done.contains(InstallStage.DOWNLOAD.id)) {
+            long have = f.archive(c).length();
+            if (f.baseSize > 0 && have >= f.baseSize * 95 / 100) {
+                out.add(InstallStage.DOWNLOAD.id);
+            }
+        }
+        return out;
     }
 
     /** 根据中断阶段给出恢复策略（纯文本，写日志用） */
@@ -136,6 +194,20 @@ public final class InstallRecovery {
             RuntimeLog.write(c, null, "install", "onAppStart selftest=" + wantSelfTest);
             if (wantSelfTest) {
                 RootfsTransaction.selfTest(c);
+            }
+            // 1.35.0（INS-002）：恢复分支只读自检，仅在排障键打开时运行
+            if (sp.getBoolean("debug_ins002_selftest", false)) {
+                String result = InstallRecoverySelfTest.run(c);
+                RuntimeLog.write(c, null, "install", "ins002 recovery selftest " + result);
+                InstallDiagnostics.info(c, "-", Config.flavorId(), "selftest",
+                        "安装恢复自检 " + result);
+            }
+            // 1.35.0（INS-003）：适配器六项统一自检，仅在排障键打开时运行
+            if (sp.getBoolean("debug_ins003_selftest", false)) {
+                String result = com.linuxbox.app.distro.DistroAdapterSelfTest.run(c);
+                RuntimeLog.write(c, null, "install", "ins003 adapter selftest " + result);
+                InstallDiagnostics.info(c, "-", Config.flavorId(), "selftest",
+                        "发行版适配器自检 " + result);
             }
         } catch (Exception e) {
             RuntimeLog.write(c, null, "install", "onAppStart selftest exception: "

@@ -6,6 +6,10 @@ LinuxBox/*.log
 *.idsig
 *.log
 
+# Python 语法检查产物（切勿打进 APK assets / 入库）
+__pycache__/
+*.pyc
+
 # 大体积测试产物（真机截图、导出诊断包）
 LinuxBox/docs/shots/
 *.zip

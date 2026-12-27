@@ -7,9 +7,13 @@ import android.system.Os;
 
 import com.linuxbox.app.diagnostics.LogCenter;
 import com.linuxbox.app.distro.DistroAdapters;
+import com.linuxbox.app.installer.InstallDiagnostics;
 import com.linuxbox.app.installer.InstallJournal;
 import com.linuxbox.app.installer.InstallRecovery;
 import com.linuxbox.app.installer.InstallStage;
+import com.linuxbox.app.installer.InstallStageLog;
+import com.linuxbox.app.installer.PackageFailure;
+import com.linuxbox.app.installer.PackageManagerCheck;
 import com.linuxbox.app.installer.RootfsTransaction;
 import com.linuxbox.app.installer.SystemIntegrity;
 import com.linuxbox.app.runtime.RuntimeLog;
@@ -53,8 +57,24 @@ public class Installer {
 
     /** 安装（或切换）指定系统。切换时旧的 rootfs 会被清掉再解压新系统。 */
     public void start(final OsFlavor target, final boolean force) {
+        // 1.35.0（INS-002）：上次安装中断时，恢复必须使用 Journal 记录的发行版，
+        // 不能沿用首页当前选择，否则会把未完成事务的 A 系统残留与 B 系统镜像混在一起
+        final OsFlavor flavor;
+        OsFlavor recover = InstallRecovery.recoveryFlavor(app);
+        InstallDiagnostics.info(app, "-", target.id, "start",
+                "恢复决策：首页目标=" + target.id + "，Journal 发行版="
+                        + (recover == null ? "-" : recover.id));
+        if (recover != null && !recover.id.equals(target.id)) {
+            flavor = recover;
+            cb.log("! 检测到上次安装中断，按 Journal 恢复：" + recover.title()
+                    + "（不使用首页当前选择的 " + target.name + "）");
+            InstallDiagnostics.recovery(app, "-", recover.id, "start", true,
+                    "按 Journal 记录的发行版恢复，忽略首页选择 " + target.id);
+        } else {
+            flavor = target;
+        }
         // 目标系统成为"当前系统"，后续路径、源、桌面脚本都按它走
-        Config.setFlavorId(target.id);
+        Config.setFlavorId(flavor.id);
         Config.savePrefs(app);
         acquireWakeLock();
         new Thread(new Runnable() {
@@ -69,11 +89,17 @@ public class Installer {
                         msg = "已安装";
                         return;
                     }
-                    install(target);
+                    install(flavor);
                     ok = true;
-                    msg = target.name + " 安装完成";
+                    msg = flavor.name + " 安装完成";
                 } catch (Exception e) {
                     msg = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+                    // 1.35.0（INS-002 / INS-005）：失败阶段、原始退出码与脱敏原因落盘
+                    int rc = PackageFailure.exitCodeOf(msg);
+                    InstallJournal.stageFailed(app, rc, msg);
+                    String failedStage = InstallStageLog.interruptedStage(app, logSession);
+                    InstallDiagnostics.failure(app, logSession, flavor.id,
+                            failedStage.isEmpty() ? "-" : failedStage, rc, 0, msg);
                     // 1.34.0（IN-001）：把失败阶段与原因写进安装状态文件，下次启动能识别
                     InstallJournal.finish(app, false, msg);
                     cb.log("");
@@ -105,10 +131,20 @@ public class Installer {
         if (prev != null && !prev.tx.isEmpty()) {
             log("! 按 Journal 检测到未完成的安装事务：" + prev.tx + "（" + prev.flavorId + " / " + prev.stage + "）");
         }
-        RootfsTransaction.recoverLeftovers(app, flavor,
-                prev == null ? "无 Journal" : prev.stage + "/" + prev.tx);
+        try {
+            RootfsTransaction.recoverLeftovers(app, flavor,
+                    prev == null ? "无 Journal" : prev.stage + "/" + prev.tx);
+            InstallDiagnostics.recovery(app, "-", flavor.id, "start", true,
+                    "按 Journal 检查并清理未完成事务：" + (prev == null ? "-" : prev.tx));
+        } catch (Exception e) {
+            InstallDiagnostics.recovery(app, "-", flavor.id, "start", false,
+                    "未完成事务清理失败：" + InstallDiagnostics.redact(e.getMessage()));
+            throw e;
+        }
 
         // 1.34.0（IN-001 / IN-003）：先读上一次的安装状态，再登记本次
+        // 1.35.0（INS-002）：在 begin 清空阶段轨迹之前，先算出上次「安全完成」可跳过的阶段
+        final java.util.Set<String> skippable = InstallRecovery.skippableStages(app, flavor);
         InstallRecovery.Pending pending = InstallRecovery.inspect(app, flavor);
         InstallJournal.begin(app, flavor);
         InstallJournal.Snapshot js = InstallJournal.read(app);
@@ -141,7 +177,13 @@ public class Installer {
         // 1. 运行时
         cb.progress(5, "释放 proot 运行时");
         log("[1/5] 释放内置 proot 运行时（离线，无需联网）");
-        ensureRuntime();
+        if (skippable.contains(InstallStage.PREPARE.id)) {
+            log("  ↷ 上次「准备」阶段已安全完成且 proot 运行时仍在，本次跳过（不重复执行）");
+            InstallDiagnostics.recovery(app, logSession, flavor.id, InstallStage.PREPARE.id,
+                    true, "跳过已安全完成的 prepare 阶段");
+        } else {
+            ensureRuntime();
+        }
         InstallJournal.stage(app, InstallStage.PREPARE, "proot 运行时已释放");
 
         // 2. 下载 / 释放内置镜像
@@ -151,6 +193,15 @@ public class Installer {
         InstallJournal.stage(app, InstallStage.DOWNLOAD, "准备镜像 " + flavor.baseFile);
         File archive = Config.rootfsArchive(app, flavor);
         long expect = flavor.baseSize;
+        // 1.35.0（INS-002）：产物可验证且上次阶段已安全完成时，不重复执行下载/释放镜像
+        final boolean skipDownload = skippable.contains(InstallStage.DOWNLOAD.id);
+        if (skipDownload) {
+            log("  ↷ 上次「下载镜像」阶段已安全完成且镜像完整，本次跳过（不重复执行）");
+            cb.progress(60, "镜像已就绪");
+            InstallDiagnostics.recovery(app, logSession, flavor.id, InstallStage.DOWNLOAD.id,
+                    true, "跳过已安全完成的 download 阶段");
+        }
+        if (!skipDownload) {
         if (flavor.bundledAsset != null && assetExists(flavor.bundledAsset)) {
             log("使用安装包内置的系统镜像（离线，无需联网）");
             if (archive.exists()) {
@@ -199,6 +250,7 @@ public class Installer {
             });
             }
         }
+        } // if (!skipDownload) —— INS-002 跳过已完成阶段
 
         // 3. 解压
         // 1.34.0（IN-002）：三个来源（内置 / 已存在 / 下载导入）都收敛到这里统一校验完整性
@@ -218,20 +270,35 @@ public class Installer {
         extractConfigureAndVerify(flavor, archive, got,
                 js != null && js.session != null ? js.session : "");
 
-        // 5.5 系统完整性检查（1.34.0 / IN-007）：把 dpkg / pacman 状态写成报告，不阻塞安装
-        try {
-            log("");
-            log("[5.5/5] 系统完整性检查");
-            SystemIntegrity.Report ir = SystemIntegrity.checkAndLog(app, flavor);
-            log("  结论：" + ir.summary());
-            for (int i = 0; i < ir.items.size(); i++) {
-                com.linuxbox.app.installer.PackageManagerCheck.Item it = ir.items.get(i);
-                if (it.level != com.linuxbox.app.installer.PackageManagerCheck.OK) {
-                    log("  " + it.line());
-                }
+        // 5.5 系统完整性检查（INS-002：安装完成必须执行，不允许跳过）
+        InstallJournal.stage(app, InstallStage.VERIFY, "安装完成完整性检查");
+        log("");
+        log("[5.5/5] 系统完整性检查（安装完成必经）");
+        long integrityStart = System.currentTimeMillis();
+        SystemIntegrity.Report ir = SystemIntegrity.checkAndLog(app, flavor);
+        log("  结论：" + ir.summary());
+        StringBuilder blocking = new StringBuilder();
+        for (int i = 0; i < ir.items.size(); i++) {
+            PackageManagerCheck.Item it = ir.items.get(i);
+            if (it.level != PackageManagerCheck.OK) {
+                log("  " + it.line());
             }
-        } catch (Exception e) {
-            log("  （完整性检查跳过：" + e.getMessage() + "）");
+            if (it.level == PackageManagerCheck.FAIL && PackageManagerCheck.isBlocking(it.key)) {
+                blocking.append(it.key).append(' ');
+            }
+        }
+        InstallDiagnostics.command(app, logSession, flavor.id, InstallStage.VERIFY.id,
+                "integrity-check", blocking.length() == 0 ? 0 : 1,
+                System.currentTimeMillis() - integrityStart, ir.summary());
+        if (blocking.length() > 0) {
+            throw new IOException("安装完整性检查未通过（" + ir.summary() + "，核心项："
+                    + blocking.toString().trim() + "），详见 install-diagnostics.txt 与 integrity-"
+                    + flavor.id + ".txt");
+        }
+        if (ir.pkg != null) {
+            for (String advice : ir.pkg.advice) {
+                log("  建议：" + advice);
+            }
         }
 
         writeText(Config.installedFlag(app), "installed=" + System.currentTimeMillis() + "\narch=arm64\n");
@@ -330,6 +397,8 @@ public class Installer {
             committed = true;
             InstallJournal.tx(app, "");
             log("  ✓ 安装事务已提交：" + tx.name);
+            InstallDiagnostics.recovery(app, logSession, flavor.id, InstallStage.EXTRACT.id,
+                    true, "安装事务提交成功：" + tx.name);
 
             // 自检（ProotShell 使用 Config.rootfsDir，此时指向正式 rootfs）
             cb.progress(97, "自检");
@@ -344,8 +413,12 @@ public class Installer {
                 String tag = "kill-on-exit=" + combo[0] + ", link2symlink=" + combo[1];
                 log("  尝试 " + tag);
                 try {
+                    long probeStart = System.currentTimeMillis();
                     String out = ProotShell.runForOutputLogged(app, logSession, "installer",
                             "echo LINUXBOX_OK; uname -m; cat /etc/os-release | head -2", 120000);
+                    InstallDiagnostics.command(app, logSession, flavor.id, InstallStage.VERIFY.id,
+                            "container-probe " + tag, out.contains("LINUXBOX_OK") ? 0 : 1,
+                            System.currentTimeMillis() - probeStart, out);
                     if (out.contains("LINUXBOX_OK")) {
                         log(out.trim());
                         log("✓ 自检通过：" + tag);
@@ -368,25 +441,34 @@ public class Installer {
             boolean cleaned = RootfsTransaction.finishTx(app, flavor, tx);
             if (cleaned && !tx.backup.exists() && !tx.stage.exists()) {
                 InstallJournal.tx(app, "");
+                InstallDiagnostics.recovery(app, logSession, flavor.id, InstallStage.EXTRACT.id,
+                        true, "事务目录已清理干净：" + tx.name);
             } else {
                 InstallJournal.tx(app, tx.name);
                 log("! 事务目录尚未清理干净，已记入 Journal 供下次恢复：" + tx.name);
+                InstallDiagnostics.recovery(app, logSession, flavor.id, InstallStage.EXTRACT.id,
+                        false, "事务目录未清理干净，记入 Journal 待下次恢复：" + tx.name);
             }
         }
     }
 
     /** 事务失败回滚：优先把旧系统原位恢复，再清理临时解压目录 */
     private void rollbackTx(OsFlavor flavor, RootfsTransaction.Tx tx, boolean committed, boolean hadOld) {
+        boolean restored = false;
         try {
             File rootfs = Config.rootfsDir(app, flavor);
             if (committed && rootfs.exists() && tx.backup.exists()) {
                 if (rootfs.renameTo(tx.stage) && tx.backup.renameTo(rootfs)) {
+                    restored = true;
                     log("  ✓ 事务回滚：已恢复提交前的旧系统");
                 } else {
                     log("  ! 事务回滚失败：新目录=" + rootfs + "，备份=" + tx.backup);
                 }
+            } else if (!committed && !hadOld) {
+                restored = true; // 无旧系统可恢复，临时目录清掉即为干净状态
             } else if (!committed && hadOld && !rootfs.exists() && tx.backup.exists()) {
                 if (tx.backup.renameTo(rootfs)) {
+                    restored = true;
                     log("  ✓ 事务中止：旧系统已原位恢复，未受本次失败影响");
                 } else {
                     log("  ! 旧系统恢复失败，备份保留在 " + tx.backup);
@@ -400,6 +482,10 @@ public class Installer {
             }
         } catch (Exception e) {
             log("  ! 事务回滚异常：" + (e.getMessage() == null ? e.toString() : e.getMessage()));
+        } finally {
+            InstallDiagnostics.recovery(app, logSession, flavor.id, InstallStage.EXTRACT.id,
+                    restored, restored ? "事务回滚完成，旧系统已恢复或现场干净"
+                            : "事务回滚未完全成功，详见 install.log 与 install-diagnostics.txt");
         }
     }
 
@@ -545,6 +631,15 @@ public class Installer {
         } else {
             configurePacman(rootfs, flavor);
         }
+        // 1.35.0（INS-003）：校验适配器声明与真实写入一致，防止把 apt 处理套到 pacman 系统
+        com.linuxbox.app.distro.DistroProfile prof = DistroAdapters.of(flavor).profile();
+        if (prof.isApt() != flavor.isApt() || !prof.sourcesMatchManager()
+                || !new File(rootfs, prof.sourcesConfig).exists()) {
+            throw new IOException("发行版适配器与软件源配置不一致（" + flavor.id + " / "
+                    + prof.packageManager + " / " + prof.sourcesConfig + "），已中止安装");
+        }
+        InstallDiagnostics.info(app, logSession, flavor.id, InstallStage.CONFIGURE.id,
+                DistroAdapters.of(flavor).initFlow(app));
 
         // shell 环境
         String profile = "\n# ---- 掌上Linux ----\n"
@@ -819,6 +914,7 @@ public class Installer {
                             + (full ? "1.0–1.3 GB" : "400 MB") + " ===");
                     callback.progress(5, full ? "安装桌面核心与常用软件" : "安装桌面核心");
                     final int[] lines = {0};
+                    final long cmdStart = System.currentTimeMillis();
                     int code = ProotShell.runLogged(app, logSession, "installer",
                             "bash /root/setup-desktop.sh " + (full ? "full" : "lite"),
                             new ProotShell.LineListener() {
@@ -831,6 +927,9 @@ public class Installer {
                                     callback.progress(pct, "安装桌面组件");
                                 }
                             });
+                    InstallDiagnostics.command(app, logSession, Config.flavorId(), "desktop-setup",
+                            "bash /root/setup-desktop.sh " + (full ? "full" : "lite"),
+                            code, System.currentTimeMillis() - cmdStart, "输出见 installer.log");
                     if (code != 0) {
                         throw new IOException("脚本退出码 " + code);
                     }
@@ -2367,6 +2466,12 @@ public class Installer {
             copyAssetTo(ctx, "runtime/dock.py", new File(dir, "dock.py"));
             // 1.15.0：macOS 风格顶部菜单栏（顶栏）+ 左上角 logo
             copyAssetTo(ctx, "runtime/menubar.py", new File(dir, "menubar.py"));
+            // DS-001～DS-007：自研桌面壳层的 Desktop Core + Integration Layer。
+            // 只拷贝不启动；startdock.sh 设 PYTHONPATH 后由 dock.py / menubar.py 加载。
+            // 每次进首页 ensureAppLayer 都会给三套已装系统刷新一遍，三套发行版行为一致。
+            for (String f : Config.DESKTOP_SHELL_ASSETS) {
+                copyAssetTo(ctx, "runtime/lds/" + f, new File(dir, "lds/" + f));
+            }
             copyAssetTo(ctx, "runtime/mb-logo.png", new File(icons, "mb-logo.png"));
             // 1.15.0：自绘 xfwm4 窗口主题（深色圆角标题栏 + 红黄绿交通灯）
             File macTheme = new File(dir, "mac-theme");
@@ -2604,6 +2709,9 @@ public class Installer {
                 boolean ok = false;
                 String msg = "";
                 int total = 0;
+                // 1.35.0（INS-004 / INS-005）：保留原始退出码与脱敏输出尾部用于失败分类
+                int code = -1;
+                final StringBuilder outputTail = new StringBuilder();
                 logSession = RuntimeLog.newSessionId();
                 for (String p : pkgs.split("\\s+")) {
                     if (p.length() > 0) {
@@ -2651,12 +2759,20 @@ public class Installer {
                         callback.progress(5, "准备安装");
                         cmd = adapter.buildInstallCommand(pkgs, total);
                     }
-                    int code = ProotShell.runLogged(app, logSession, "installer", cmd, new ProotShell.LineListener() {
+                    long cmdStart = System.currentTimeMillis();
+                    code = ProotShell.runLogged(app, logSession, "installer", cmd, new ProotShell.LineListener() {
                         @Override
                         public void onLine(String line) {
                             callback.log(line);
+                            outputTail.append(line).append('\n');
+                            if (outputTail.length() > 16000) {
+                                outputTail.delete(0, outputTail.length() - 16000);
+                            }
                         }
                     });
+                    InstallDiagnostics.command(app, logSession, Config.flavorId(), "install-software",
+                            cmd, code, System.currentTimeMillis() - cmdStart,
+                            outputTail.substring(Math.max(0, outputTail.length() - 1200)));
                     if (code != 0) {
                         throw new IOException("安装命令退出码 " + code);
                     }
@@ -2667,7 +2783,20 @@ public class Installer {
                     callback.progress(100, "完成");
                 } catch (Exception e) {
                     msg = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
-                    callback.log("✗ 安装失败：" + msg);
+                    // 1.35.0（INS-004）：区分网络 / 锁冲突 / 数据库损坏 / 安装失败，并保留原始退出码
+                    int rc = code != -1 ? code : PackageFailure.exitCodeOf(msg);
+                    PackageManagerCheck.Result pkg = PackageManagerCheck.check(app, Config.flavor());
+                    PackageFailure.Info info = PackageFailure.classify(rc, outputTail.toString(), pkg);
+                    callback.log("✗ 安装失败（" + info.kind.label + "，原始退出码 " + rc + "）：" + msg);
+                    for (String a : info.advice) {
+                        callback.log("  建议：" + a);
+                    }
+                    InstallDiagnostics.failure(app, logSession, Config.flavorId(), "install-software",
+                            rc, 0, info.kind.label + "：" + info.reason);
+                    for (String a : info.advice) {
+                        InstallDiagnostics.recovery(app, logSession, Config.flavorId(),
+                                "install-software", false, "建议：" + a);
+                    }
                 } finally {
                     callback.done(ok, msg);
                     releaseWakeLock();

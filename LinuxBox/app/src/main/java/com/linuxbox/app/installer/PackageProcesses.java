@@ -29,6 +29,20 @@ public final class PackageProcesses {
     private static final Pattern PROOT_ARGS = Pattern.compile(
             "(^|[\\s/;&|])(apt-get|apt|dpkg|pacman|pamac|yay|paru)([\\s;&|]|$)");
 
+    private static final String[] APT_DIRECT = {
+            "apt", "apt-get", "aptitude", "dpkg", "dpkg-deb", "dpkg-query",
+            "unattended-upgr", "packagekitd"
+    };
+    private static final String[] PACMAN_DIRECT = {
+            "pacman", "pamac-daemon", "yay", "paru"
+    };
+
+    /** apt 系命令参数特征 */
+    private static final Pattern APT_ARGS = Pattern.compile(
+            "(^|[\\s/;&|])(apt-get|apt|dpkg|aptitude|unattended-upgr)([\\s;&|]|$)");
+    private static final Pattern PACMAN_ARGS = Pattern.compile(
+            "(^|[\\s/;&|])(pacman|pamac|yay|paru)([\\s;&|]|$)");
+
     private PackageProcesses() {
     }
 
@@ -39,6 +53,40 @@ public final class PackageProcesses {
             return true;
         }
         return busy(ps);
+    }
+
+    /**
+     * 1.35.0（INS-004）：只判断指定包管理器的进程是否在跑。
+     * 清理 dpkg 锁时只看 apt/dpkg 进程，清理 db.lck 时只看 pacman 进程，
+     * 避免「另一套包管理器在跑」被误判成可清理或反之。
+     */
+    public static boolean busyFor(String manager) {
+        boolean apt = !"pacman".equals(manager);
+        String ps = RuntimeHealthChecker.listProcesses();
+        if (ps.isEmpty()) {
+            return true; // ps 不可用时保守认为忙
+        }
+        String[] direct = apt ? APT_DIRECT : PACMAN_DIRECT;
+        Pattern args = apt ? APT_ARGS : PACMAN_ARGS;
+        for (String raw : ps.split("\n")) {
+            String t = raw.trim();
+            if (t.isEmpty() || t.startsWith("NAME") || t.startsWith("[")
+                    || t.contains("system/bin/sh") || t.contains("ps -A -o NAME")) {
+                continue;
+            }
+            int sp = t.indexOf(' ');
+            String name = sp < 0 ? t : t.substring(0, sp);
+            String arg = sp < 0 ? "" : t.substring(sp + 1);
+            for (String d : direct) {
+                if (name.equals(d)) {
+                    return true;
+                }
+            }
+            if ("proot".equals(name) && args.matcher(arg).find()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     static boolean busy(String ps) {

@@ -16,9 +16,6 @@ import os
 import re
 import sys
 import time
-import ctypes
-import ctypes.util
-import subprocess
 import traceback
 
 import gi
@@ -26,6 +23,13 @@ import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 from gi.repository import Gtk, Gdk, GLib, GdkPixbuf  # noqa: E402
+
+# DS-001~007：UI 层只依赖 Desktop Core，不再自己 ctypes/subprocess 操作底层 Linux。
+# lds 包由 Installer.ensureDock 铺到同一目录，startdock.sh 会设置 PYTHONPATH。
+from lds.core import get_core  # noqa: E402
+from lds import eventbus as lds_ev  # noqa: E402
+
+CORE = get_core()
 
 CONF_DIR = os.path.expanduser("~/.config/linuxbox")
 ICON_DIR = os.path.join(CONF_DIR, "icons")
@@ -138,152 +142,22 @@ menu separator {
 CSS = CSS.encode("utf-8")
 
 
-# ---------------- X11 ----------------
-class X11(object):
-    def __init__(self):
-        self.ok = False
-        try:
-            name = ctypes.util.find_library("X11") or "libX11.so.6"
-            self.lib = ctypes.CDLL(name)
-            self.lib.XOpenDisplay.restype = ctypes.c_void_p
-            self.dpy = self.lib.XOpenDisplay(None)
-            if not self.dpy:
-                log("XOpenDisplay failed")
-                return
-            self.lib.XDefaultRootWindow.restype = ctypes.c_ulong
-            self.lib.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
-            self.root = self.lib.XDefaultRootWindow(self.dpy)
-            self.lib.XInternAtom.restype = ctypes.c_ulong
-            self.lib.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
-            self.lib.XSendEvent.restype = ctypes.c_int
-            self.lib.XSendEvent.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int,
-                                            ctypes.c_long, ctypes.c_void_p]
-            self.lib.XRaiseWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
-            self.lib.XChangeProperty.restype = ctypes.c_int
-            self.lib.XChangeProperty.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong,
-                                                 ctypes.c_ulong, ctypes.c_int, ctypes.c_int,
-                                                 ctypes.c_void_p, ctypes.c_int]
-            self.lib.XFlush.argtypes = [ctypes.c_void_p]
-            self.ok = True
-        except Exception:
-            log("X11 init fail", traceback.format_exc())
-
-    class _ClientMsg(ctypes.Structure):
-        _fields_ = [
-            ("type", ctypes.c_int),
-            ("serial", ctypes.c_ulong),
-            ("send_event", ctypes.c_int),
-            ("display", ctypes.c_void_p),
-            ("window", ctypes.c_ulong),
-            ("message_type", ctypes.c_ulong),
-            ("format", ctypes.c_int),
-            ("data", ctypes.c_long * 5),
-        ]
-
-    def _send(self, win, msg_name, data0, mask):
-        atom = self.lib.XInternAtom(self.dpy, msg_name.encode(), 0)
-        ev = self._ClientMsg()
-        ctypes.memset(ctypes.byref(ev), 0, ctypes.sizeof(ev))
-        ev.type = 33
-        ev.send_event = 1
-        ev.display = self.dpy
-        ev.window = win
-        ev.message_type = atom
-        ev.format = 32
-        ev.data[0] = data0
-        self.lib.XSendEvent(self.dpy, self.root, 0, mask, ctypes.byref(ev))
-        self.lib.XFlush(self.dpy)
-
-    def activate(self, win):
-        if not self.ok:
-            return
-        try:
-            self._send(win, "_NET_ACTIVE_WINDOW", 2, (1 << 20) | (1 << 19))
-            self.lib.XRaiseWindow(self.dpy, win)
-            self.lib.XFlush(self.dpy)
-        except Exception:
-            log("activate fail", traceback.format_exc())
-
-    def close(self, win):
-        if self.ok:
-            try:
-                self._send(win, "_NET_CLOSE_WINDOW", 2, (1 << 20) | (1 << 19))
-            except Exception:
-                pass
-
-    def iconify(self, win):
-        if not self.ok:
-            return
-        try:
-            self._send(win, "WM_CHANGE_STATE", 3, (1 << 20) | (1 << 19))
-            self.lib.XFlush(self.dpy)
-        except Exception:
-            pass
-
-    def strut(self, win, top, width):
-        """给顶栏占位：_NET_WM_STRUT_PARTIAL + _NET_WM_STRUT"""
-        if not self.ok:
-            return
-        try:
-            atom = self.lib.XInternAtom(self.dpy, b"_NET_WM_STRUT_PARTIAL", 0)
-            vals = (ctypes.c_long * 12)(0, 0, top, 0, 0, 0, 0, 0, 0, width - 1, 0, 0)
-            self.lib.XChangeProperty(self.dpy, win, atom, 6, 32, 0, ctypes.byref(vals), 12)
-            atom2 = self.lib.XInternAtom(self.dpy, b"_NET_WM_STRUT", 0)
-            vals2 = (ctypes.c_long * 4)(0, 0, top, 0)
-            self.lib.XChangeProperty(self.dpy, win, atom2, 6, 32, 0, ctypes.byref(vals2), 4)
-            self.lib.XFlush(self.dpy)
-        except Exception:
-            log("strut fail", traceback.format_exc())
-
-
-X = X11()
+# ---------------- X11（DS-001：委托给 Integration Layer） ----------------
+# 1.34.0 这里是一整份 ctypes X11 封装；已抽到 lds/integration/x11.py，
+# UI 只保留 X 这个名字，所有方法签名不变，成熟菜单逻辑无需改动。
+X = CORE.x11
 
 
 def run_out(args):
-    try:
-        p = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=4)
-        return p.stdout.decode("utf-8", "replace")
-    except Exception:
-        return ""
+    """唯一命令入口改为 CommandAdapter（白名单 + 超时 + 降级）。"""
+    r = CORE.commands.run(args)
+    return r.out if r.ok else ""
 
 
-IGNORE_TYPES = ("_NET_WM_WINDOW_TYPE_DESKTOP", "_NET_WM_WINDOW_TYPE_DOCK",
-                "_NET_WM_WINDOW_TYPE_TOOLBAR", "_NET_WM_WINDOW_TYPE_MENU",
-                "_NET_WM_WINDOW_TYPE_SPLASH", "_NET_WM_WINDOW_TYPE_DROPDOWN_MENU",
-                "_NET_WM_WINDOW_TYPE_POPUP_MENU", "_NET_WM_WINDOW_TYPE_TOOLTIP",
-                "_NET_WM_WINDOW_TYPE_NOTIFICATION")
-
-
+# DS-001：窗口枚举与 IGNORE_TYPES 由 lds.integration.x11.WindowSource 统一提供，
+# 这里只保留同名入口，供菜单 / 排列 / 刷新逻辑继续调用。
 def list_windows():
-    raw = run_out(["xprop", "-root", "_NET_CLIENT_LIST"])
-    ids = re.findall(r"0x[0-9a-fA-F]+", raw)
-    if not ids:
-        return []
-    act = re.findall(r"0x[0-9a-fA-F]+", run_out(["xprop", "-root", "_NET_ACTIVE_WINDOW"]))
-    active = act[0] if act else ""
-    out = []
-    for wid in ids:
-        info = run_out(["xprop", "-id", wid, "WM_NAME", "WM_CLASS",
-                        "_NET_WM_WINDOW_TYPE", "_NET_WM_STATE"])
-        if not info:
-            continue
-        m = re.search(r"_NET_WM_WINDOW_TYPE\(ATOM\) = (.+)", info)
-        typ = m.group(1) if m else ""
-        if any(t in typ for t in IGNORE_TYPES):
-            continue
-        if "_NET_WM_STATE_SKIP_TASKBAR" in info:
-            continue
-        title = ""
-        m = re.search(r'WM_NAME\((?:STRING|COMPOUND_TEXT|UTF8_STRING)\) = "?([^"\n]*)"?', info)
-        if m:
-            title = m.group(1).strip()
-        cls = ""
-        m = re.search(r'WM_CLASS\(STRING\) = (.+)', info)
-        if m:
-            cls = m.group(1).replace('"', " ").strip()
-        out.append({"id": wid, "title": title or cls or "窗口", "cls": cls,
-                    "active": wid == active})
-    return out
+    return CORE.windows.list_windows()
 
 
 # WM_CLASS 片段 → 中文应用名（顶栏显示真实应用名，不用窗口标题）
@@ -316,60 +190,27 @@ def app_name(cls, title):
 
 
 def net_state():
-    """读真实网络状态：有线 / 无线 / 未连接"""
-    best = ""
+    """DS-006：LinuxStatus 由 StatusProvider 从 /sys/class/net 采集（仍是真实状态）。"""
     try:
-        for n in sorted(os.listdir("/sys/class/net")):
-            if n == "lo":
-                continue
-            try:
-                with open("/sys/class/net/%s/operstate" % n) as f:
-                    st = f.read().strip()
-            except Exception:
-                continue
-            if st == "up":
-                if n.startswith("wl"):
-                    best = "无线"
-                elif n.startswith("eth") or n.startswith("en"):
-                    best = best or "有线"
-                else:
-                    best = best or "已连接"
-        if not best:
-            # 1.25.0：颜色必须写 #RRGGBB。以前这里是 rgba(...)，GTK 的 Pango 解析不了，
-            # set_markup 直接报 "should be a color specification" 并被丢弃 ——
-            # 顶栏那个圆点从来没显示过，网络状态其实一直只有文字。
-            return "未连接", "#8C8C8C"
+        st = CORE.status_provider.linux_status()
+        return st.net_state, st.net_color
     except Exception:
         return "网络", "#B3B3B3"
-    return best, "#50DC8C"
 
 
 def battery_state():
-    """1.25.0：读 App 写进来的平板状态（电量 / 充电 / 音量）。
+    """DS-006：宿主状态由 HostBridgeAdapter 读 App 写的文件，与 Linux 状态明确分开。
 
-    容器里既没有 upower 也没有可用的 sysfs 电池节点（proot 下 /sys 是安卓的），
-    所以状态由 App 侧 StatusBridge 每 30 秒写一份到 ~/.cache/linuxbox/status。
+    1.25.0 起 StatusBridge 每 30 秒写一份 ~/.cache/linuxbox/status；
+    容器里没有 upower / 可用电池 sysfs，读不到时返回 None 让顶栏留空。
     """
-    p = os.path.expanduser("~/.cache/linuxbox/status")
-    pct, chg, vol = None, False, None
     try:
-        with open(p) as f:
-            for line in f:
-                k, _, v = line.strip().partition("=")
-                try:
-                    if k == "battery":
-                        pct = int(v)
-                    elif k == "charging":
-                        chg = v.strip() == "1"
-                    elif k == "volume":
-                        vol = int(v)
-                except ValueError:
-                    pass
+        hs = CORE.host_bridge.host_status()
+        if not hs.available:
+            return None
+        return hs.battery, hs.charging, hs.volume
     except Exception:
         return None
-    if pct is None or pct < 0:
-        return None
-    return pct, chg, vol
 
 
 # ---------------- 顶栏 ----------------
@@ -614,14 +455,9 @@ class MenuBar(Gtk.Window):
         self._popup(m, btn)
 
     def _req(self, key):
-        """给 App 侧留一个请求文件，App 轮询到就执行（弹键盘 / 拉手势面板 / 切浮钮）"""
-        try:
-            d = "/root/.config/linuxbox/req"
-            os.makedirs(d, exist_ok=True)
-            open(os.path.join(d, key), "w").close()
-            log("req", key)
-        except Exception:
-            log("req fail", key, traceback.format_exc())
+        """DS-006：请求文件走 HostBridgeAdapter（带 key 白名单与异常隔离）。"""
+        ok = CORE.host_bridge.request(key)
+        log("req", key, ok)
 
     def _on_app(self, btn):
         m = Gtk.Menu()
@@ -746,23 +582,17 @@ class MenuBar(Gtk.Window):
 
     @staticmethod
     def _launch(cmds):
+        """DS-004：候选命令仍按顺序探测，但真正启动走 ApplicationLauncher →
+        CommandAdapter.spawn（shell=False），UI 不再自己 Popen。"""
         for c in cmds:
-            exe = None
-            if os.path.isabs(c) and os.access(c, os.X_OK):
-                exe = c
-            else:
-                for d in os.environ.get("PATH", "/usr/bin:/bin").split(":"):
-                    p = os.path.join(d, c)
-                    if os.path.exists(p) and os.access(p, os.X_OK):
-                        exe = p
-                        break
-            if exe:
-                try:
-                    subprocess.Popen([exe], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                     stdin=subprocess.DEVNULL, start_new_session=True)
-                    return True
-                except Exception:
-                    log("launch fail", exe, traceback.format_exc())
+            exe = c if (os.path.isabs(c) and os.access(c, os.X_OK)) \
+                else CORE.commands.available(c)
+            if not exe:
+                continue
+            r = CORE.launcher.launch_argv([exe], reason="topbar-menu")
+            if r.ok:
+                return True
+            log("launch fail", exe, r.reason)
         return False
 
     # ---------- 刷新 ----------

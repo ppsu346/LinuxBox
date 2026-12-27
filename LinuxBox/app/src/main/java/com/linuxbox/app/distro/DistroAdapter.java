@@ -51,4 +51,19 @@ public interface DistroAdapter {
 
     /** 拼出「安装一组包」的容器内 shell 命令（apt / pacman 差异集中在这里） */
     String buildInstallCommand(String pkgs, int total);
+
+    /**
+     * 1.35.0（INS-003）：六项统一元数据（初始化流程 / 包管理器检测 / 软件源配置 /
+     * 用户和权限初始化 / 桌面启动命令 / 系统健康检查）。调用方只读，不做发行版特判。
+     */
+    DistroProfile profile();
+
+    /**
+     * 1.35.0（INS-003）：统一初始化流程的有序步骤文本（模板方法，子类不改写顺序，
+     * 只通过 profile 提供差异）。用于日志、自检与排障，不修改 rootfs。
+     */
+    String initFlow(Context c);
+
+    /** 桌面启动命令（统一取 profile.desktopLaunchCommand） */
+    String desktopLaunchCommand();
 }

@@ -91,8 +91,12 @@ public final class SystemIntegrity {
 
     public static final class RepairResult {
         public boolean busy;
+        /** 1.35.0（INS-004）：修复命令的原始退出码，-1 表示未执行 */
+        public int exitCode = -1;
         public final List<String> actions = new ArrayList<>();
         public final List<String> skipped = new ArrayList<>();
+        /** 1.35.0（INS-004）：按检测结果给出的恢复建议 */
+        public final List<String> advice = new ArrayList<>();
 
         public int count() {
             return actions.size();
@@ -154,17 +158,21 @@ public final class SystemIntegrity {
         if (!rootfs.isDirectory()) {
             return rr;
         }
-        if (PackageProcesses.busy()) {
+        // 1.35.0（INS-004）：只关心目标包管理器的进程（apt 锁看 apt/dpkg，db.lck 看 pacman）
+        String manager = flavor.isApt() ? "apt" : "pacman";
+        PackageManagerCheck.Result pr = PackageManagerCheck.check(c, flavor);
+        rr.advice.addAll(pr.advice);
+        if (PackageProcesses.busyFor(manager) || PackageManagerCheck.HELD.equals(pr.lockState)) {
             rr.busy = true;
-            rr.skipped.add("检测到包管理进程正在运行，跳过自动修复");
+            rr.skipped.add("检测到 " + manager + " 进程或锁被持有（" + pr.lockState
+                    + "），跳过自动修复，绝不删除在用的锁文件");
             if (log != null) {
-                log.log("  （检测到包管理进程正在运行，跳过自动修复）");
+                log.log("  （检测到 " + manager + " 进程或锁被持有，跳过自动修复）");
             }
             return rr;
         }
 
         if (flavor.isApt()) {
-            PackageManagerCheck.Result pr = PackageManagerCheck.check(c, flavor);
             if (!pr.dpkgBadStatus.isEmpty()) {
                 if (!allowDpkgConfigure) {
                     rr.skipped.add("dpkg 有 " + pr.dpkgBadStatus.size() + " 个异常条目（本次不执行 dpkg --configure -a）");
@@ -177,9 +185,14 @@ public final class SystemIntegrity {
                                 "DEBIAN_FRONTEND=noninteractive dpkg --configure -a 2>&1 | tail -15; echo DPKG_RC=${PIPESTATUS[0]}",
                                 120000);
                         String tail = out == null ? "" : out.trim();
-                        rr.actions.add("dpkg --configure -a 已执行：" + tail.replace("\n", " | "));
+                        rr.exitCode = PackageFailure.exitCodeOf("DPKG_RC=" + extractRc(tail));
+                        rr.actions.add("dpkg --configure -a 已执行（rc=" + rr.exitCode + "）："
+                                + tail.replace("\n", " | "));
+                        InstallDiagnostics.command(c, "-", flavor.id, "repair",
+                                "dpkg --configure -a", rr.exitCode, 0, tail);
                         if (log != null) {
-                            log.log("  ✓ 已尝试收尾未完成的 dpkg 配置：" + tail.replace("\n", " | "));
+                            log.log("  ✓ 已尝试收尾未完成的 dpkg 配置（rc=" + rr.exitCode + "）："
+                                    + tail.replace("\n", " | "));
                         }
                     } catch (Exception e) {
                         rr.skipped.add("dpkg --configure -a 执行失败：" + e.getMessage());
@@ -189,16 +202,24 @@ public final class SystemIntegrity {
             return rr;
         }
 
-        // pacman：锁与 .part
+        // pacman：锁与 .part。删除前二次确认「无 pacman 进程 + 锁仍为 STALE」
         File lock = new File(rootfs, "var/lib/pacman/db.lck");
         if (lock.exists()) {
-            if (lock.delete()) {
-                rr.actions.add("清理残留 pacman 锁：var/lib/pacman/db.lck（已确认无 pacman 进程）");
-                if (log != null) {
-                    log.log("  ✓ 已清理残留 pacman 数据库锁（确认无 pacman 进程）");
+            PackageManagerCheck.Result confirm = PackageManagerCheck.check(c, flavor);
+            if (PackageManagerCheck.STALE.equals(confirm.lockState)
+                    && !PackageProcesses.busyFor("pacman")) {
+                if (lock.delete()) {
+                    rr.actions.add("清理残留 pacman 锁：var/lib/pacman/db.lck（二次确认无 pacman 进程）");
+                    InstallDiagnostics.recovery(c, "-", flavor.id, "repair", true,
+                            "清理 STALE 的 db.lck（二次确认无 pacman 进程）");
+                    if (log != null) {
+                        log.log("  ✓ 已清理残留 pacman 数据库锁（二次确认无 pacman 进程）");
+                    }
+                } else {
+                    rr.skipped.add("无法删除 pacman 锁文件：" + lock.getAbsolutePath());
                 }
             } else {
-                rr.skipped.add("无法删除 pacman 锁文件：" + lock.getAbsolutePath());
+                rr.skipped.add("db.lck 状态=" + confirm.lockState + "，可能已被活动进程使用，保留不删");
             }
         }
         File cache = new File(rootfs, "var/cache/pacman/pkg");
@@ -218,6 +239,20 @@ public final class SystemIntegrity {
             }
         }
         return rr;
+    }
+
+    /** 从 dpkg --configure -a 的输出里取原始退出码文本 */
+    private static String extractRc(String tail) {
+        int i = tail.lastIndexOf("DPKG_RC=");
+        if (i < 0) {
+            return "-1";
+        }
+        String s = tail.substring(i + "DPKG_RC=".length()).trim();
+        int end = 0;
+        while (end < s.length() && (Character.isDigit(s.charAt(end)) || s.charAt(end) == '-')) {
+            end++;
+        }
+        return end == 0 ? "-1" : s.substring(0, end);
     }
 
     /**

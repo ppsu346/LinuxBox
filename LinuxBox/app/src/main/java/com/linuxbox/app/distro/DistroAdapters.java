@@ -38,4 +38,9 @@ public final class DistroAdapters {
     public static DistroAdapter current(Context c) {
         return of(Config.flavorId());
     }
+
+    /** 1.35.0（INS-003）：三套适配器，供一致性自检遍历 */
+    public static DistroAdapter[] all() {
+        return new DistroAdapter[]{UBUNTU, MINT, CACHY};
+    }
 }

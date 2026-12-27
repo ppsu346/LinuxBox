@@ -36,7 +36,22 @@ public final class UbuntuAdapter extends BaseDistroAdapter {
     };
 
     public UbuntuAdapter() {
-        super(OsFlavor.UBUNTU);
+        super(OsFlavor.UBUNTU, ubuntuProfile());
+    }
+
+    /** 1.35.0（INS-003）：Ubuntu 的六项统一元数据（apt 系） */
+    private static DistroProfile ubuntuProfile() {
+        return new DistroProfile(
+                ID, "apt",
+                "runtime → image → sources → user → desktop → verify",
+                "var/lib/dpkg/status + var/lib/dpkg/info/*.list（dpkg 本地数据库）",
+                "etc/apt/sources.list.d/ubuntu.sources",
+                Config.APT_MIRRORS[0][1],
+                "root 环境(/root/.bashrc, /etc/profile.d/linuxbox.sh) + APT::Sandbox::User root",
+                "bash /root/start-desktop.sh",
+                "SystemIntegrity.check + PackageManagerCheck(apt/dpkg 锁与状态)",
+                new String[]{"var/lib/dpkg/lock-frontend", "var/lib/dpkg/lock",
+                        "var/cache/apt/archives/lock", "var/lib/apt/lists/lock"});
     }
 
     @Override

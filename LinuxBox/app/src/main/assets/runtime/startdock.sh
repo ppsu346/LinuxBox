@@ -2,11 +2,32 @@
 # 在容器内启动自研 Dock + macOS 风格顶部菜单栏（先停掉 xfce4-panel 和旧进程）
 # 注意：这里绝不能用 pkill -f 匹配 dock.py 的命令行——本脚本自身的 sh -c 参数里
 # 也含有该字符串，会把当前 proot 会话一起杀掉（实测）。
+# DS-001~007：dock.py / menubar.py 已改为只依赖 lds Desktop Core，
+# 这里负责设置 PYTHONPATH、跑一次模块自检、并在 lds 缺失时保留 XFCE 面板兜底。
 export DISPLAY=:1
 export GLYCIN_DISABLE_SANDBOX=i-know-the-risks
 cdir=/root/.config/linuxbox
 PIDF=$cdir/dock.pid
 MBF=$cdir/menubar.pid
+
+# DS-007：lds 包由 Installer.ensureDock 铺进来；缺失时不要杀掉 xfce4-panel，
+# 否则看门狗会反复拉起一个必然 ImportError 的 Dock（桌面反而没有任务栏）。
+if [ ! -f "$cdir/lds/core.py" ]; then
+  mkdir -p $cdir
+  echo "LDS: core.py 缺失，保留 xfce4-panel 兜底" >> $cdir/dock.log
+  if ! pgrep -x xfce4-panel >/dev/null 2>&1; then
+    xfce4-panel >/tmp/xfce4-panel.log 2>&1 &
+  fi
+  exit 0
+fi
+
+export PYTHONPATH="$cdir${PYTHONPATH:+:$PYTHONPATH}"
+# 自检只用临时目录 + 只读探测，失败不影响桌面；报告落到 shell-selftest.txt 便于真机排查
+if [ -f "$cdir/lds/selftest.py" ]; then
+  LDS_SELFTEST_REPORT="$cdir/shell-selftest.txt" LDS_SELFTEST_REAL=1 \
+    python3 -m lds.selftest >/dev/null 2>&1 || true
+fi
+
 pkill -x xfce4-panel 2>/dev/null
 for f in "$PIDF" "$MBF"; do
   if [ -f "$f" ]; then

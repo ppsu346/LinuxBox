@@ -67,6 +67,11 @@ public final class InstallJournal {
         s.tx = "";
         s.note = "开始安装 " + flavor.title();
         write(c, s);
+        // 1.35.0（INS-002 / INS-005）：新会话重置阶段轨迹与诊断报告
+        InstallStageLog.clear(c);
+        InstallStageLog.begin(c, s.session, InstallStage.PREPARE, s.note);
+        InstallDiagnostics.reset(c, s.session, flavor.id);
+        InstallDiagnostics.stageStart(c, s.session, flavor.id, InstallStage.PREPARE.id);
     }
 
     /** 1.35.0（INS-001）：记录 / 清除当前安装事务目录名，便于失败后按 Journal 恢复 */
@@ -80,6 +85,10 @@ public final class InstallJournal {
         write(c, s);
     }
 
+    /**
+     * 1.35.0（INS-002）：切换阶段时先把上一阶段记为「安全完成（rc=0）」，
+     * 再登记新阶段开始；阶段轨迹与统一诊断同步落盘。
+     */
     public static synchronized void stage(Context c, InstallStage stage, String note) {
         Snapshot s = read(c);
         if (s == null) {
@@ -88,7 +97,31 @@ public final class InstallJournal {
             s.session = RuntimeLog.newSessionId();
             s.startedAt = System.currentTimeMillis();
         }
+        boolean changed = s.stage != stage;
+        if (changed && s.stage != null) {
+            InstallStageLog.done(c, s.session, s.stage, 0, "阶段完成：" + s.stage.label);
+            InstallDiagnostics.stageDone(c, s.session, s.flavorId, s.stage.id, 0,
+                    stageElapsed(c, s.session, s.stage.id), "阶段完成：" + s.stage.label);
+        }
         s.stage = stage;
+        s.updatedAt = System.currentTimeMillis();
+        s.note = clean(note);
+        write(c, s);
+        if (changed) {
+            InstallStageLog.begin(c, s.session, stage, note);
+            InstallDiagnostics.stageStart(c, s.session, s.flavorId, stage.id);
+        }
+    }
+
+    /** 1.35.0（INS-002）：阶段以非零退出码结束（失败），保留原始 rc */
+    public static synchronized void stageFailed(Context c, int rc, String note) {
+        Snapshot s = read(c);
+        if (s == null || s.stage == null) {
+            return;
+        }
+        InstallStageLog.done(c, s.session, s.stage, rc == 0 ? 1 : rc, note);
+        InstallDiagnostics.stageDone(c, s.session, s.flavorId, s.stage.id,
+                rc == 0 ? 1 : rc, stageElapsed(c, s.session, s.stage.id), note);
         s.updatedAt = System.currentTimeMillis();
         s.note = clean(note);
         write(c, s);
@@ -113,13 +146,29 @@ public final class InstallJournal {
             s.session = RuntimeLog.newSessionId();
             s.startedAt = System.currentTimeMillis();
         }
+        InstallStage previous = s.stage;
         s.stage = ok ? InstallStage.DONE : InstallStage.FAILED;
         if (ok) {
             s.tx = "";
         }
+        long elapsed = previous == null ? 0 : stageElapsed(c, s.session, previous.id);
         s.updatedAt = System.currentTimeMillis();
         s.note = clean(note);
         write(c, s);
+        // 1.35.0（INS-002 / INS-005）：收尾阶段轨迹并保留原始退出码
+        if (previous != null && !previous.finished()) {
+            InstallStageLog.done(c, s.session, previous, ok ? 0 : 1, note);
+            InstallDiagnostics.stageDone(c, s.session, s.flavorId, previous.id,
+                    ok ? 0 : 1, elapsed, note);
+        }
+        InstallStageLog.begin(c, s.session, s.stage, note);
+        InstallStageLog.done(c, s.session, s.stage, ok ? 0 : 1, note);
+        InstallDiagnostics.stageDone(c, s.session, s.flavorId, s.stage.id,
+                ok ? 0 : 1, elapsed, ok ? "安装完成" : "安装失败：" + note);
+        if (!ok) {
+            InstallDiagnostics.failure(c, s.session, s.flavorId,
+                    previous == null ? "-" : previous.id, 1, elapsed, note);
+        }
     }
 
     public static synchronized void clear(Context c) {
@@ -180,6 +229,18 @@ public final class InstallJournal {
     }
 
     // ---------------------------------------------------------------- 内部
+
+    /** 1.35.0（INS-005）：以阶段轨迹里最后一次 START 的时间计算真实执行耗时 */
+    private static long stageElapsed(Context c, String session, String stageId) {
+        long start = 0;
+        for (InstallStageLog.Record r : InstallStageLog.read(c)) {
+            if ((session == null || session.isEmpty() || session.equals(r.session))
+                    && stageId.equals(r.stage) && InstallStageLog.START.equals(r.status)) {
+                start = r.at;
+            }
+        }
+        return start <= 0 ? 0 : Math.max(0, System.currentTimeMillis() - start);
+    }
 
     private static void write(Context c, Snapshot s) {
         File tmp = new File(Config.baseDir(c), "install.state.tmp");

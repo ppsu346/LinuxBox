@@ -38,6 +38,17 @@ public final class PackageManagerCheck {
     public static final int WARN = 1;
     public static final int FAIL = 2;
 
+    /** 1.35.0（INS-004）：锁状态 —— 无锁 / 残留锁（无进程）/ 被活动进程持有 */
+    public static final String NONE = "NONE";
+    public static final String STALE = "STALE";
+    public static final String HELD = "HELD";
+
+    private static final String[] APT_LOCKS = {
+            "var/lib/dpkg/lock-frontend", "var/lib/dpkg/lock",
+            "var/cache/apt/archives/lock", "var/lib/apt/lists/lock"
+    };
+    private static final String[] PACMAN_LOCKS = {"var/lib/pacman/db.lck"};
+
     public static final class Item {
         public final String key;
         public final String name;
@@ -71,6 +82,25 @@ public final class PackageManagerCheck {
         public boolean pacmanLock;
         /** pacman local 数据库条目数 */
         public int pacmanLocalCount;
+        /** 1.35.0（INS-004）：锁状态 NONE / STALE / HELD */
+        public String lockState = NONE;
+        /** 锁是否被活动包管理进程持有（HELD 时绝不可清理） */
+        public boolean lockHeldByProcess;
+        /** 实际存在的锁文件（相对 rootfs） */
+        public final List<String> lockPaths = new ArrayList<>();
+        /** 可执行的恢复建议（只读检测产出，不执行动作） */
+        public final List<String> advice = new ArrayList<>();
+
+        /** 本地包数据库或 dpkg 状态出现核心损坏 */
+        public boolean databaseCorrupt() {
+            for (Item it : items) {
+                if (it.level == FAIL && ("dpkg-status".equals(it.key)
+                        || "pacman-local".equals(it.key) || "dpkg-bins".equals(it.key))) {
+                    return true;
+                }
+            }
+            return false;
+        }
 
         public boolean hasFail() {
             for (Item it : items) {
@@ -158,7 +188,64 @@ public final class PackageManagerCheck {
         } else {
             checkPacman(rootfs, r);
         }
+        // 1.35.0（INS-004）：两套包管理器的锁都要检查，且必须区分「残留」与「被进程持有」
+        checkLocks(rootfs, r);
+        buildAdvice(r);
         return r;
+    }
+
+    /** 结果项是否属于「安装完成必须无失败」的核心项 */
+    public static boolean isBlocking(String key) {
+        return "rootfs".equals(key) || "dpkg-status".equals(key)
+                || "pacman-local".equals(key) || "dpkg-bins".equals(key);
+    }
+
+    private static void checkLocks(File rootfs, Result r) {
+        String[] paths = r.isApt ? APT_LOCKS : PACMAN_LOCKS;
+        for (String p : paths) {
+            if (new File(rootfs, p).exists()) {
+                r.lockPaths.add(p);
+            }
+        }
+        boolean any = !r.lockPaths.isEmpty();
+        boolean busy = PackageProcesses.busy();
+        r.lockHeldByProcess = any && busy;
+        r.lockState = !any ? NONE : (busy ? HELD : STALE);
+        String pm = r.isApt ? "dpkg / apt" : "pacman";
+        String detail;
+        if (!any) {
+            detail = "未发现锁文件（检查 " + paths.length + " 个位置）";
+        } else if (r.lockHeldByProcess) {
+            detail = "存在 " + r.lockPaths + "，且检测到包管理进程在运行（HELD，不可清理）";
+        } else {
+            detail = "存在 " + r.lockPaths + "，但无包管理进程（STALE，可由安全修复处理）";
+        }
+        r.items.add(new Item("pkg-lock", pm + " 锁文件", any ? WARN : OK, detail));
+    }
+
+    /** 汇总恢复建议：不同失败原因给不同动作，不直接执行任何修改 */
+    private static void buildAdvice(Result r) {
+        if (HELD.equals(r.lockState)) {
+            r.advice.add("等待正在运行的包管理进程结束；db.lck / dpkg 锁当前被持有，不要手工删除");
+        } else if (STALE.equals(r.lockState)) {
+            if (r.isApt) {
+                r.advice.add("确认无 apt/dpkg 进程后执行：dpkg --configure -a（App 安全修复会自动尝试）");
+            } else {
+                r.advice.add("确认无 pacman 进程后由 App 安全修复清理 /var/lib/pacman/db.lck");
+            }
+        }
+        if (!r.dpkgBadStatus.isEmpty()) {
+            r.advice.add("存在 " + r.dpkgBadStatus.size() + " 个 dpkg 异常条目，可在「打开终端」执行：dpkg --configure -a");
+        }
+        if (!r.missingBinaries.isEmpty()) {
+            r.advice.add("核心包二进制缺失，建议在首页重装当前系统（dpkg 数据库与实际文件不一致）");
+        }
+        if (!r.isApt && r.pacmanLocalCount == 0) {
+            r.advice.add("pacman 本地数据库为空，可在「打开终端」执行：pacman -Syy，或重装该系统");
+        }
+        if (r.partFiles > 0) {
+            r.advice.add("存在 " + r.partFiles + " 个 .part 残留下载，确认无 pacman 进程后可清理");
+        }
     }
 
     // ---------------------------------------------------------------- apt
@@ -321,17 +408,8 @@ public final class PackageManagerCheck {
                 r.pacmanLocalCount > 0 ? r.pacmanLocalCount + " 个已安装包"
                         : "var/lib/pacman/local 为空或缺失"));
 
-        File lock = new File(rootfs, "var/lib/pacman/db.lck");
-        r.pacmanLock = lock.exists();
-        boolean busy = PackageProcesses.busy();
-        if (lock.exists()) {
-            r.items.add(new Item("pacman-lock", "pacman 数据库锁",
-                    busy ? WARN : WARN,
-                    busy ? "存在 db.lck，且检测到包管理进程在运行（不可清理）"
-                            : "存在 db.lck 但无包管理进程（可安全清理）"));
-        } else {
-            r.items.add(new Item("pacman-lock", "pacman 数据库锁", OK, "无残留锁"));
-        }
+        // 1.35.0（INS-004）：锁状态统一由 checkLocks() 判定并产出 pkg-lock 项，这里只保留布尔字段
+        r.pacmanLock = new File(rootfs, "var/lib/pacman/db.lck").exists();
 
         File cache = new File(rootfs, "var/cache/pacman/pkg");
         File[] fs = cache.isDirectory() ? cache.listFiles() : null;

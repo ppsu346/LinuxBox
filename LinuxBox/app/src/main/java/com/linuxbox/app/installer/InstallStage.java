@@ -39,4 +39,10 @@ public enum InstallStage {
         }
         return null;
     }
+
+    /** 1.35.0（INS-002）：按 id 取中文名，未知 id 原样返回 */
+    public static String labelOf(String id) {
+        InstallStage s = byId(id);
+        return s == null ? (id == null ? "-" : id) : s.label;
+    }
 }

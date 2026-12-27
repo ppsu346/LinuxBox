@@ -9,9 +9,6 @@ import os
 import re
 import sys
 import time
-import ctypes
-import ctypes.util
-import subprocess
 import traceback
 
 import gi
@@ -19,6 +16,13 @@ import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 from gi.repository import Gtk, Gdk, GLib, GdkPixbuf  # noqa: E402
+
+# DS-001~007：UI 层只依赖 Desktop Core 与 Integration Layer 的常量，
+# 不再自己 ctypes / subprocess 操作 X11 与 Linux 命令。
+from lds.core import get_core  # noqa: E402
+from lds.integration.x11 import IGNORE_TYPES_FIT  # noqa: E402
+
+CORE = get_core()
 
 CONF_DIR = os.path.expanduser("~/.config/linuxbox")
 ICON_DIR = os.path.join(CONF_DIR, "icons")
@@ -94,39 +98,38 @@ label.dockclock { color: rgba(255,255,255,0.96); }
 image { -gtk-icon-style: regular; }
 """ % (int(RADIUS), px(9))).encode("utf-8")
 
-# 1.13.0：Dock 跟着「精简 / 完整」装法走 —— 没装的软件不放图标，点了不会没反应（死图标）
-# 文件走自研 files.py（Thunar 客户端在 proot 里白屏）；终端优先 xterm（xfce4-terminal 在 proot 里静默失败）
-def _has_browser():
-    for p in ("/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome-stable",
-              "/usr/bin/epiphany", "/usr/bin/epiphany-browser",
-              "/usr/bin/firefox", "/usr/lib/firefox/firefox"):
-        if os.path.exists(p) and os.access(p, os.X_OK):
-            return True
-    return False
+# DS-003/DS-005：固定应用来自 dock.json 的 pinned（空则用 AppRegistry 默认固定项）。
+# 图标优先用自带的 dock-*.png（26.04 的 gdk-pixbuf 走 glycin/bwrap 沙箱，proot 里不可靠），
+# 没有自带图标时退回 .desktop 的 Icon 字段经 AppRegistry 解析出的路径。
+BUILTIN_ICONS = {
+    "xfce4-appfinder": ("应用", "dock-app.png"),
+    "lb-web": ("浏览器", "dock-web.png"),
+    "lb-code": ("代码", "dock-code.png"),
+    "lb-blender": ("3D 建模", "dock-blender.png"),
+    "lb-files": ("文件", "dock-files.png"),
+    "lb-term": ("终端", "dock-term.png"),
+    "lb-store": ("软件", "dock-soft.png"),
+    "lb-software": ("软件", "dock-soft.png"),
+    "lb-settings": ("设置", "dock-set.png"),
+}
 
 
-LAUNCHERS = [
-    # 提示、启动命令候选、自带图标、是否可用（None=总是显示）
-    ("应用", ["xfce4-appfinder"], "dock-app.png", ["/usr/bin/xfce4-appfinder"]),
-    ("浏览器", ["/root/browser.sh"], "dock-web.png", "browser"),
-    ("代码", ["/root/vscode.sh"], "dock-code.png", ["/opt/vscode/bin/code"]),
-    ("3D 建模", ["/root/blender.sh"], "dock-blender.png", ["/usr/bin/blender"]),
-    ("文件", ["/root/files.sh", "thunar"], "dock-files.png", None),
-    ("终端", ["xterm", "xfce4-terminal"], "dock-term.png", None),
-    ("软件", ["/root/store.sh", "synaptic"], "dock-soft.png", None),
-    ("设置", ["xfce4-settings-manager"], "dock-set.png", ["/usr/bin/xfce4-settings-manager"]),
-]
-
-
-def _launcher_available(need):
-    if need is None:
-        return True
-    if need == "browser":
-        return _has_browser()
-    for p in need:
-        if os.path.exists(p) and os.access(p, os.X_OK):
-            return True
-    return False
+def pinned_apps():
+    """返回 [(app_id, label, icon_path_or_name)]，只含真实可启动的应用（不死图标）。"""
+    reg = CORE.app_registry
+    cfg = CORE.config
+    pinned = list(cfg.get("dock", "pinned", []) or []) if cfg else []
+    if not pinned:
+        pinned = reg.default_pinned() if reg else []
+    out = []
+    for app_id in pinned:
+        e = reg.get(app_id) if reg else None
+        if e is None or not CORE.launcher.launchable(app_id):
+            continue
+        label, png = BUILTIN_ICONS.get(app_id, (e.name, None))
+        icon = os.path.join(ICON_DIR, png) if png else (reg.resolve_icon(e.icon) if reg else None)
+        out.append((app_id, label, icon))
+    return out
 
 # WM_CLASS → 自带图标
 CLASS_ICONS = {
@@ -158,175 +161,27 @@ CLASS_ICONS = {
 # 这里每 8 秒比一次可用性签名，变了就重建图标行（不重启 Dock 进程，不动窗口按钮）。
 RESCAN_SECONDS = 8
 
-IGNORE_TYPES = ("_NET_WM_WINDOW_TYPE_DESKTOP", "_NET_WM_WINDOW_TYPE_DOCK",
-                "_NET_WM_WINDOW_TYPE_TOOLBAR", "_NET_WM_WINDOW_TYPE_MENU",
-                "_NET_WM_WINDOW_TYPE_SPLASH", "_NET_WM_WINDOW_TYPE_DROPDOWN_MENU",
-                "_NET_WM_WINDOW_TYPE_POPUP_MENU", "_NET_WM_WINDOW_TYPE_TOOLTIP",
-                "_NET_WM_WINDOW_TYPE_NOTIFICATION")
-
-# 1.15.6：这些类型的窗口不该被"新窗口铺满"动到（对话框、工具面板、通知）
-IGNORE_TYPES_FIT = ("_NET_WM_WINDOW_TYPE_DIALOG", "_NET_WM_WINDOW_TYPE_UTILITY",
-                    "_NET_WM_WINDOW_TYPE_SPLASH", "_NET_WM_WINDOW_TYPE_TOOLTIP",
-                    "_NET_WM_WINDOW_TYPE_MENU", "_NET_WM_WINDOW_TYPE_DROPDOWN_MENU",
-                    "_NET_WM_WINDOW_TYPE_POPUP_MENU",
-                    "_NET_WM_WINDOW_TYPE_NOTIFICATION", "_NET_WM_WINDOW_TYPE_DESKTOP",
-                    "_NET_WM_WINDOW_TYPE_DOCK")
-
-# 期望尺寸小于这个值的算"小工具窗口"，保持原样（计算器量级是 300×200）
 AUTOFIT_MIN_W = 560
 AUTOFIT_MIN_H = 420
 
 
-# ---------------- X11：激活 / 关闭窗口 ----------------
-class X11(object):
-    def __init__(self):
-        self.ok = False
-        try:
-            name = ctypes.util.find_library("X11") or "libX11.so.6"
-            self.lib = ctypes.CDLL(name)
-            self.lib.XOpenDisplay.restype = ctypes.c_void_p
-            self.dpy = self.lib.XOpenDisplay(None)
-            if not self.dpy:
-                log("XOpenDisplay failed")
-                return
-            self.lib.XDefaultRootWindow.restype = ctypes.c_ulong
-            self.lib.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
-            self.root = self.lib.XDefaultRootWindow(self.dpy)
-            self.lib.XInternAtom.restype = ctypes.c_ulong
-            self.lib.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
-            self.lib.XSendEvent.restype = ctypes.c_int
-            self.lib.XSendEvent.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int,
-                                            ctypes.c_long, ctypes.c_void_p]
-            self.lib.XRaiseWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
-            self.lib.XFlush.argtypes = [ctypes.c_void_p]
-            # 1.27.0：写 strut 属性。必须声明 argtypes，否则 ctypes 会把
-            # Display* 当 32 位 int 传，64 位进程上直接段错误（实测）
-            self.lib.XChangeProperty.restype = ctypes.c_int
-            self.lib.XChangeProperty.argtypes = [
-                ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong,
-                ctypes.c_ulong, ctypes.c_int, ctypes.c_int,
-                ctypes.c_void_p, ctypes.c_int]
-            self.ok = True
-        except Exception:
-            log("X11 init fail", traceback.format_exc())
-
-    class _ClientMsg(ctypes.Structure):
-        _fields_ = [
-            ("type", ctypes.c_int),
-            ("serial", ctypes.c_ulong),
-            ("send_event", ctypes.c_int),
-            ("display", ctypes.c_void_p),
-            ("window", ctypes.c_ulong),
-            ("message_type", ctypes.c_ulong),
-            ("format", ctypes.c_int),
-            ("data", ctypes.c_long * 5),
-        ]
-
-    def _send(self, win, msg_name, data0, mask):
-        atom = self.lib.XInternAtom(self.dpy, msg_name.encode(), 0)
-        ev = self._ClientMsg()
-        ctypes.memset(ctypes.byref(ev), 0, ctypes.sizeof(ev))
-        ev.type = 33  # ClientMessage
-        ev.send_event = 1
-        ev.display = self.dpy
-        ev.window = win
-        ev.message_type = atom
-        ev.format = 32
-        ev.data[0] = data0
-        self.lib.XSendEvent(self.dpy, self.root, 0, mask, ctypes.byref(ev))
-        self.lib.XFlush(self.dpy)
-
-    def activate(self, win):
-        if not self.ok:
-            return
-        try:
-            self._send(win, "_NET_ACTIVE_WINDOW", 2, (1 << 20) | (1 << 19))
-            self.lib.XRaiseWindow(self.dpy, win)
-            self.lib.XFlush(self.dpy)
-        except Exception:
-            log("activate fail", traceback.format_exc())
-
-    def close(self, win):
-        if not self.ok:
-            return
-        try:
-            self._send(win, "_NET_CLOSE_WINDOW", 2, (1 << 20) | (1 << 19))
-        except Exception:
-            log("close fail", traceback.format_exc())
-
-    def strut_bottom(self, win, bottom, width):
-        """1.27.0：把 Dock 占的底部空间报给窗口管理器。
-
-        _NET_WM_STRUT_PARTIAL 的取值顺序是
-        left / right / top / bottom / left_start_y / left_end_y /
-        right_start_y / right_end_y / top_start_x / top_end_x /
-        bottom_start_x / bottom_end_x。
-        之前只有顶栏声明了 strut，所以 _NET_WORKAREA 只让出顶部 43px，
-        最大化/铺满的窗口会把底部状态栏压到 Dock 底下（文件管理器实测）。
-        """
-        if not self.ok:
-            return
-        try:
-            atom = self.lib.XInternAtom(self.dpy, b"_NET_WM_STRUT_PARTIAL", 0)
-            vals = (ctypes.c_long * 12)(0, 0, 0, bottom, 0, 0, 0, 0, 0, 0,
-                                        0, max(0, width - 1))
-            self.lib.XChangeProperty(self.dpy, win, atom, 6, 32, 0,
-                                     ctypes.cast(vals, ctypes.c_void_p), 12)
-            atom2 = self.lib.XInternAtom(self.dpy, b"_NET_WM_STRUT", 0)
-            vals2 = (ctypes.c_long * 4)(0, 0, 0, bottom)
-            self.lib.XChangeProperty(self.dpy, win, atom2, 6, 32, 0,
-                                     ctypes.cast(vals2, ctypes.c_void_p), 4)
-            self.lib.XFlush(self.dpy)
-        except Exception:
-            log("strut fail", traceback.format_exc())
+# ---------------- X11（DS-001：委托给 Integration Layer） ----------------
+# 1.34.0 这里是一整份 ctypes X11 封装；已抽到 lds/integration/x11.py，
+# UI 只保留 X 这个名字，方法签名不变，成熟 autofit/strut 逻辑无需改动。
+X = CORE.x11
 
 
-X = X11()
 
-
-# ---------------- 窗口枚举（xprop） ----------------
+# ---------------- 窗口枚举（DS-001：委托给 Integration Layer） ----------------
 def run_out(args):
-    try:
-        p = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                           timeout=4)
-        return p.stdout.decode("utf-8", "replace")
-    except Exception:
-        return ""
+    """唯一命令入口：CommandAdapter（白名单 + 超时 + 降级）。"""
+    r = CORE.commands.run(args)
+    return r.out if r.ok else ""
 
 
 def list_windows():
-    """返回 [{id, title, cls, active}]"""
-    raw = run_out(["xprop", "-root", "_NET_CLIENT_LIST"])
-    ids = re.findall(r"0x[0-9a-fA-F]+", raw)
-    if not ids:
-        return []
-    act = re.findall(r"0x[0-9a-fA-F]+", run_out(["xprop", "-root", "_NET_ACTIVE_WINDOW"]))
-    active = act[0] if act else ""
-    out = []
-    for wid in ids:
-        info = run_out(["xprop", "-id", wid, "WM_NAME", "WM_CLASS",
-                        "_NET_WM_WINDOW_TYPE", "_NET_WM_STATE"])
-        if not info:
-            continue
-        typ = ""
-        m = re.search(r"_NET_WM_WINDOW_TYPE\(ATOM\) = (.+)", info)
-        if m:
-            typ = m.group(1)
-        if any(t in typ for t in IGNORE_TYPES):
-            continue
-        if "_NET_WM_STATE_SKIP_TASKBAR" in info:
-            continue
-        title = ""
-        m = re.search(r'WM_NAME\((?:STRING|COMPOUND_TEXT|UTF8_STRING)\) = "?([^"\n]*)"?', info)
-        if m:
-            title = m.group(1).strip()
-        cls = ""
-        m = re.search(r'WM_CLASS\(STRING\) = (.+)', info)
-        if m:
-            cls = m.group(1)
-        out.append({"id": wid, "title": title or cls or "窗口", "cls": cls,
-                    "active": wid == active})
-    return out
+    """窗口状态由 WindowSource 提供，UI 只消费结果。"""
+    return CORE.windows.list_windows()
 
 
 class Dock(Gtk.Window):
@@ -384,11 +239,8 @@ class Dock(Gtk.Window):
         self.connect("size-allocate", lambda *a: GLib.idle_add(self.reposition))
         self.connect("destroy", Gtk.main_quit)
 
-        for label, cmds, png, need in LAUNCHERS:
-            if not _launcher_available(need):
-                log("skip launcher", label, "（没装，精简版不显示）")
-                continue
-            self.add_launcher(label, cmds, png)
+        for app_id, label, icon in pinned_apps():
+            self.add_launcher(app_id, label, icon)
 
         self.sep = Gtk.Separator(orientation=Gtk.Orientation.VERTICAL)
         self.sep.set_margin_start(px(6))
@@ -413,13 +265,15 @@ class Dock(Gtk.Window):
         GLib.timeout_add_seconds(RESCAN_SECONDS, self.rescan_launchers)
         log("start dpi=%d dock_h=%d icon=%d x11=%s" % (DPI, DOCK_H, ICON, X.ok))
 
-    # ---------- 1.15.3：装完软件自动出现图标 ----------
+    # ---------- 1.15.3：装完软件自动出现图标（DS-003 改由 AppRegistry 签名驱动） ----------
     @staticmethod
     def _launcher_sig():
-        return tuple(label for label, _c, _p, need in LAUNCHERS if _launcher_available(need))
+        return tuple(a[0] for a in pinned_apps())
 
     def rescan_launchers(self):
         try:
+            # 低频扫描 .desktop 索引，签名不变不重解析；不扫整个文件系统
+            CORE.app_registry.refresh()
             sig = self._launcher_sig()
             if sig != self._launch_sig:
                 log("launchers changed", " ".join(sig))
@@ -432,13 +286,11 @@ class Dock(Gtk.Window):
         return True
 
     def rebuild_launchers(self):
-        """清掉图标行与分隔条，按当前安装情况重排；窗口按钮行一起换新的。"""
+        """清掉图标行与分隔条，按当前固定应用重排；窗口按钮行一起换新的。"""
         for child in list(self.box.get_children()):
             self.box.remove(child)
-        for label, cmds, png, need in LAUNCHERS:
-            if not _launcher_available(need):
-                continue
-            self.add_launcher(label, cmds, png)
+        for app_id, label, icon in pinned_apps():
+            self.add_launcher(app_id, label, icon)
         self.box.pack_start(self.sep, False, False, 0)
         self.box.pack_start(self.winbox, False, False, 0)
         self.box.show_all()
@@ -517,8 +369,9 @@ class Dock(Gtk.Window):
             GLib.Bytes.new(bytes(out)), GdkPixbuf.Colorspace.RGB, True, 8, w, h, w * 4)
 
     def _png_image(self, png):
-        path = os.path.join(ICON_DIR, png)
-        if not os.path.exists(path):
+        # png 可以是自带图标名，也可以是 AppRegistry.resolve_icon 给出的绝对路径
+        path = png if (png and os.path.isabs(png)) else os.path.join(ICON_DIR, png or "")
+        if not path or not os.path.exists(path):
             return None
         side = int(round(ICON * HIDPI))
         pb = None
@@ -538,7 +391,7 @@ class Dock(Gtk.Window):
             log("png scale fail", png, traceback.format_exc())
             return None
 
-    def add_launcher(self, label, cmds, png):
+    def add_launcher(self, app_id, label, png):
         btn = Gtk.Button()
         btn.get_style_context().add_class("dockbtn")
         btn.set_relief(Gtk.ReliefStyle.NONE)
@@ -548,44 +401,29 @@ class Dock(Gtk.Window):
             img = Gtk.Image.new_from_icon_name("application-x-executable", Gtk.IconSize.DIALOG)
             img.set_pixel_size(ICON)
         btn.add(img)
-        btn.connect("clicked", lambda *_: self.launch(cmds))
+        btn.connect("clicked", lambda *_: self.launch(app_id))
         self.box.pack_start(btn, False, False, 0)
 
     @staticmethod
-    def launch(cmds):
-        for c in cmds:
-            if os.path.isabs(c) and os.access(c, os.X_OK):
-                exe = c
-            else:
-                exe = None
-                for d in os.environ.get("PATH", "/usr/bin:/bin:/usr/sbin").split(":"):
-                    p = os.path.join(d, c)
-                    if os.path.exists(p) and os.access(p, os.X_OK):
-                        exe = p
-                        break
-            if exe:
-                try:
-                    log("launch", exe)
-                    subprocess.Popen([exe], stdout=subprocess.DEVNULL,
-                                     stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
-                                     start_new_session=True)
-                    return True
-                except Exception:
-                    log("launch fail", exe, traceback.format_exc())
-        log("no exe among", cmds)
-        return False
+    def launch(app_id):
+        """DS-004：Dock 点击只发 app_id，Exec 解析与进程创建全在 Core/Integration 层。"""
+        r = CORE.launch(app_id)
+        if r is None or not r.ok:
+            log("launch fail", app_id, r.reason if r else "no-core")
+            return False
+        log("launch", app_id, "pid=", r.pid)
+        return True
 
     # ---------- 窗口 ----------
     def refresh_windows(self):
+        """DS-001：窗口状态由 Core 的 WindowSource 轮询并发 WINDOWS_CHANGED 事件，
+        签名不变时不重建 UI；命令执行全在 Integration 层。"""
         try:
-            wins = list_windows()
-            sig = "|".join("%s:%s:%s" % (w["id"], w["title"], w["active"]) for w in wins)
-            if sig != self._win_sig:
+            changed, wins = CORE.poll_windows()
+            sig = CORE.windows.signature(wins)
+            if changed or sig != self._win_sig:
                 self._win_sig = sig
                 self.rebuild_windows(wins)
-            else:
-                # 窗口标题/激活态没变，但可能 dock 尺寸变了
-                pass
             self.autofit(wins)
         except Exception:
             log("refresh fail", traceback.format_exc())
@@ -593,9 +431,14 @@ class Dock(Gtk.Window):
 
     # ---------- 新窗口铺满（1.15.6） ----------
     def _autofit_enabled(self):
+        # 兼容 App 侧 Config 写的 autofit 纯文本开关；没有它再读 desktop.json
         try:
             with open(os.path.join(CONF_DIR, "autofit")) as f:
                 return f.read().strip() != "0"
+        except Exception:
+            pass
+        try:
+            return bool(CORE.config.get("desktop", "autofit", True))
         except Exception:
             return True
 
@@ -681,6 +524,14 @@ class Dock(Gtk.Window):
                 if key in w["cls"]:
                     png = val
                     break
+            if png is None:
+                # DS-003：WM_CLASS 也能反查 AppRegistry 里 .desktop 的 Icon
+                try:
+                    e = CORE.app_registry.by_wm_class(w["cls"])
+                    if e is not None:
+                        png = CORE.app_registry.resolve_icon(e.icon)
+                except Exception:
+                    pass
             img = self._png_image(png or "dock-win.png")
             if img is None:
                 img = Gtk.Image.new_from_icon_name("application-x-executable", Gtk.IconSize.DIALOG)

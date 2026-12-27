@@ -33,7 +33,21 @@ public final class CachyOSAdapter extends BaseDistroAdapter {
     };
 
     public CachyOSAdapter() {
-        super(OsFlavor.CACHY);
+        super(OsFlavor.CACHY, cachyProfile());
+    }
+
+    /** 1.35.0（INS-003）：CachyOS 的六项统一元数据（pacman 系，绝不复用 apt 逻辑） */
+    private static DistroProfile cachyProfile() {
+        return new DistroProfile(
+                ID, "pacman",
+                "runtime → image → sources → user → desktop → verify",
+                "var/lib/pacman/local/<pkg>-<ver> + var/lib/pacman/db.lck（pacman 本地数据库）",
+                "etc/pacman.d/mirrorlist",
+                Config.PACMAN_MIRRORS[0][1],
+                "root 环境(/root/.bashrc, /etc/profile.d/linuxbox.sh) + pacman DisableSandbox + 移除 mkinitcpio 钩子",
+                "bash /root/start-desktop.sh",
+                "SystemIntegrity.check + PackageManagerCheck(pacman db.lck/.part/sync)",
+                new String[]{"var/lib/pacman/db.lck"});
     }
 
     @Override

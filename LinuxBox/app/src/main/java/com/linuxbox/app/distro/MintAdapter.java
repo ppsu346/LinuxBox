@@ -27,7 +27,22 @@ public final class MintAdapter extends BaseDistroAdapter {
     private static final String[] MINT_VISUAL = {"mint-y-icons", "mint-themes", "mint-artwork", "mint-x-icons"};
 
     public MintAdapter() {
-        super(OsFlavor.MINT);
+        super(OsFlavor.MINT, mintProfile());
+    }
+
+    /** 1.35.0（INS-003）：Mint 的六项统一元数据（apt 系，noble 基座 + Mint 视觉） */
+    private static DistroProfile mintProfile() {
+        return new DistroProfile(
+                ID, "apt",
+                "runtime → image → sources → user → desktop → verify",
+                "var/lib/dpkg/status + var/lib/dpkg/info/*.list（dpkg 本地数据库）",
+                "etc/apt/sources.list.d/ubuntu.sources",
+                Config.APT_MIRRORS[0][1],
+                "root 环境(/root/.bashrc, /etc/profile.d/linuxbox.sh) + APT::Sandbox::User root + Mint-Y 主题配置",
+                "bash /root/start-desktop.sh",
+                "SystemIntegrity.check + PackageManagerCheck(apt/dpkg 锁与状态)",
+                new String[]{"var/lib/dpkg/lock-frontend", "var/lib/dpkg/lock",
+                        "var/cache/apt/archives/lock", "var/lib/apt/lists/lock"});
     }
 
     @Override
