@@ -22,10 +22,13 @@ if [ ! -f "$cdir/lds/core.py" ]; then
 fi
 
 export PYTHONPATH="$cdir${PYTHONPATH:+:$PYTHONPATH}"
-# 自检只用临时目录 + 只读探测，失败不影响桌面；报告落到 shell-selftest.txt 便于真机排查
+# 自检只用临时目录 + 只读探测，失败不影响桌面；报告/输出/rc 全部落盘便于真机排查。
+# DS-008~011：自检含 X11 事件 API 用例，必须是非阻塞的（XNextEvent 先查 XPending），
+# 否则会卡住 startdock.sh，进而让桌面组件在 RT-003 桌面阶段超时。
 if [ -f "$cdir/lds/selftest.py" ]; then
   LDS_SELFTEST_REPORT="$cdir/shell-selftest.txt" LDS_SELFTEST_REAL=1 \
-    python3 -m lds.selftest >/dev/null 2>&1 || true
+    python3 -m lds.selftest >"$cdir/shell-selftest.log" 2>&1
+  echo $? > "$cdir/shell-selftest.rc"
 fi
 
 pkill -x xfce4-panel 2>/dev/null

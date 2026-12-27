@@ -2472,6 +2472,15 @@ public class Installer {
             for (String f : Config.DESKTOP_SHELL_ASSETS) {
                 copyAssetTo(ctx, "runtime/lds/" + f, new File(dir, "lds/" + f));
             }
+            // DS-010/011：全屏应用启动器与窗口概览（按需由 Core.open_ui 启动，不进看门狗）。
+            // 单独隔离异常：UI 资产缺失/损坏不能影响既有 dock、图标、startdock.sh 的部署。
+            try {
+                for (String f : Config.DESKTOP_SHELL_UI_ASSETS) {
+                    copyAssetTo(ctx, "runtime/" + f, new File(dir, f));
+                }
+            } catch (Exception e) {
+                android.util.Log.w("LinuxBox", "ensureDock: LDS UI assets skipped", e);
+            }
             copyAssetTo(ctx, "runtime/mb-logo.png", new File(icons, "mb-logo.png"));
             // 1.15.0：自绘 xfwm4 窗口主题（深色圆角标题栏 + 红黄绿交通灯）
             File macTheme = new File(dir, "mac-theme");

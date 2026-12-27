@@ -80,6 +80,8 @@ class DesktopConfig(object):
         self._logger = logger
         self._lock = threading.RLock()
         self._cache = {}
+        self._stamps = {}         # module -> (mtime_ns, size)，检测别的进程改了配置
+        self._last_check = 0.0
         self.recovered = []       # 本轮发生损坏恢复的模块
         self.migrated = []        # 本轮发生迁移的模块
         try:
@@ -88,6 +90,7 @@ class DesktopConfig(object):
             pass
         for m in MODULES:
             self._cache[m] = self._load(m)
+            self._stamps[m] = self._stamp(m)
 
     def _log(self, *a):
         if self._logger:
@@ -180,10 +183,32 @@ class DesktopConfig(object):
         return data
 
     # ---------- 读 ----------
+    def _stamp(self, module):
+        try:
+            st = os.stat(self.path(module))
+            return (st.st_mtime_ns, st.st_size)
+        except Exception:
+            return (0, 0)
+
+    def _externally_changed(self, module):
+        """别的进程（Launchpad / 控制中心）改了 JSON 时让本进程缓存失效。
+
+        只做 os.stat（无子进程），且 0.4s 内不重复 stat；Dock 的 8s 重扫足够感知。
+        """
+        now = time.time()
+        if now - self._last_check < 0.4:
+            return False
+        self._last_check = now
+        stamp = self._stamp(module)
+        changed = stamp != self._stamps.get(module)
+        if changed:
+            self._stamps[module] = stamp
+        return changed
+
     def get(self, module, key=None, default=None):
         with self._lock:
             data = self._cache.get(module)
-            if data is None:
+            if data is None or self._externally_changed(module):
                 data = self._load(module)
                 self._cache[module] = data
             if key is None:
@@ -210,6 +235,7 @@ class DesktopConfig(object):
                 self._log("config write fail", module, str(e))
                 return False
             self._cache[module] = data
+            self._stamps[module] = self._stamp(module)
         if publish:
             try:
                 publish(module=module, key=key, value=value)
@@ -230,6 +256,7 @@ class DesktopConfig(object):
                 self._log("config replace fail", module, str(e))
                 return False
             self._cache[module] = merged
+            self._stamps[module] = self._stamp(module)
         if publish:
             try:
                 publish(module=module, key=None, value=None)

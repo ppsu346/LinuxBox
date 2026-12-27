@@ -20,6 +20,7 @@ from gi.repository import Gtk, Gdk, GLib, GdkPixbuf  # noqa: E402
 # DS-001~007：UI 层只依赖 Desktop Core 与 Integration Layer 的常量，
 # 不再自己 ctypes / subprocess 操作 X11 与 Linux 命令。
 from lds.core import get_core  # noqa: E402
+from lds import eventbus as lds_ev  # noqa: E402
 from lds.integration.x11 import IGNORE_TYPES_FIT  # noqa: E402
 
 CORE = get_core()
@@ -94,9 +95,27 @@ button.dockbtn {
 button.dockbtn:hover { background-color: rgba(255,255,255,0.13); }
 button.dockbtn:active { background-color: rgba(255,255,255,0.24); }
 button.dockbtn.active { background-color: rgba(255,255,255,0.10); }
+/* DS-009：固定应用的运行指示与当前应用高亮（不新增 widget 高度也能区分） */
+button.dockpin.running { background-color: rgba(248,136,37,0.16); }
+button.dockpin.active { background-color: rgba(248,136,37,0.34); }
 label.dockclock { color: rgba(255,255,255,0.96); }
 image { -gtk-icon-style: regular; }
-""" % (int(RADIUS), px(9))).encode("utf-8")
+""" % (int(RADIUS), px(9)))
+
+# DS-009：Dock 的窗口列表菜单（触控行高对齐顶栏菜单，深色底白字）
+MENU_CSS = ("""
+menu {
+  background-color: rgba(24,26,32,0.99);
+  border: 1px solid rgba(255,255,255,0.14);
+  border-radius: %dpx;
+  padding: %dpx;
+  font-size: %dpx;
+}
+menu menuitem { border-radius: %dpx; padding: %dpx %dpx; min-height: %dpx; }
+menu menuitem label { color: rgba(246,247,249,0.98); font-size: %dpx; }
+menu menuitem:hover, menu menuitem:active { background-color: rgba(248,136,37,0.92); }
+""" % (px(12), px(6), px(15), px(9), px(8), px(14), px(26), px(15)))
+CSS = (CSS + MENU_CSS).encode("utf-8")
 
 # DS-003/DS-005：固定应用来自 dock.json 的 pinned（空则用 AppRegistry 默认固定项）。
 # 图标优先用自带的 dock-*.png（26.04 的 gdk-pixbuf 走 glycin/bwrap 沙箱，proot 里不可靠），
@@ -180,8 +199,8 @@ def run_out(args):
 
 
 def list_windows():
-    """窗口状态由 WindowSource 提供，UI 只消费结果。"""
-    return CORE.windows.list_windows()
+    """DS-009：窗口状态改为 WindowTracker 的内存快照（事件驱动），不再执行 xprop。"""
+    return CORE.tracker_windows()
 
 
 class Dock(Gtk.Window):
@@ -235,6 +254,10 @@ class Dock(Gtk.Window):
         self.box.set_margin_bottom(PAD_Y)
         self.add(self.box)
 
+        # DS-009：必须在第一次 add_launcher 之前初始化引用表
+        self._pin_btns = {}
+        self._pin_dots = {}
+
         self.connect("realize", lambda *_: GLib.idle_add(self.reposition))
         self.connect("size-allocate", lambda *a: GLib.idle_add(self.reposition))
         self.connect("destroy", Gtk.main_quit)
@@ -252,6 +275,10 @@ class Dock(Gtk.Window):
         self.winbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=px(2))
         self.box.pack_start(self.winbox, False, False, 0)
 
+        # DS-009：窗口状态事件订阅（引用表已在 box 之后初始化）
+        CORE.events.subscribe(lds_ev.WINDOWS_CHANGED, self._on_windows_changed)
+        CORE.events.subscribe(lds_ev.DOCK_STATE_CHANGED, self._on_windows_changed)
+
         # 1.15.0：时钟交给顶部菜单栏（macOS 的时间在右上角），Dock 里不再重复放
         self.clock = Gtk.Label()
         self.clock.get_style_context().add_class("dockclock")
@@ -260,10 +287,93 @@ class Dock(Gtk.Window):
         self._win_sig = ""
         self._launch_sig = self._launcher_sig()
         self._tick_clock()
-        GLib.timeout_add_seconds(2, self.refresh_windows)
-        GLib.timeout_add(800, self.refresh_windows)
+        # DS-009：不再每 800ms/2s 跑 xprop 轮询。低频 tick 只清 X11 事件队列（无子进程），
+        # 真正状态变化由 tracker 发 WINDOWS_CHANGED 事件驱动 UI 重建。
+        GLib.timeout_add(200, self._core_tick)
+        self._update_pin_indicators()
+        self.refresh_windows()
         GLib.timeout_add_seconds(RESCAN_SECONDS, self.rescan_launchers)
-        log("start dpi=%d dock_h=%d icon=%d x11=%s" % (DPI, DOCK_H, ICON, X.ok))
+        log("start dpi=%d dock_h=%d icon=%d x11=%s tracker=%s"
+            % (DPI, DOCK_H, ICON, X.ok,
+               CORE.tracker.mode if CORE.tracker else "none"))
+
+    # ---------- DS-009：事件驱动与 Dock 运行状态 ----------
+    def _core_tick(self):
+        """GLib 低频定时器：只消费 X11 事件队列，无事件时零子进程。"""
+        try:
+            CORE.tracker_tick()
+        except Exception:
+            log("core tick fail", traceback.format_exc())
+        return True
+
+    def _on_windows_changed(self, name, **payload):
+        GLib.idle_add(self._idle_refresh)
+        return None
+
+    def _idle_refresh(self):
+        self.refresh_windows()
+        return False
+
+    def _update_pin_indicators(self):
+        """固定图标的运行指示点与当前应用高亮，只改 CSS/可见性，不重建图标行。"""
+        dm = CORE.dock_manager
+        for app_id, btn in self._pin_btns.items():
+            running = dm.is_running(app_id) if dm else False
+            active = dm.is_active(app_id) if dm else False
+            ctx = btn.get_style_context()
+            if running:
+                ctx.add_class("running")
+            else:
+                ctx.remove_class("running")
+            if active:
+                ctx.add_class("active")
+            else:
+                ctx.remove_class("active")
+            dot = self._pin_dots.get(app_id)
+            if dot is not None:
+                dot.set_visible(bool(running))
+
+    def _popup(self, menu, button):
+        """触屏「按下即抬起」：延后 140ms 再弹，避免同次抬指立刻关掉菜单。"""
+        menu.show_all()
+        self._app_menu = menu
+
+        def _do():
+            try:
+                menu.popup_at_widget(button, Gdk.Gravity.SOUTH_WEST,
+                                     Gdk.Gravity.NORTH_WEST, None)
+            except Exception:
+                log("popup fail", traceback.format_exc())
+            return False
+
+        GLib.timeout_add(140, _do)
+
+    def _on_launcher_clicked(self, app_id, button):
+        """DS-009：一个应用多个窗口时先给窗口列表，否则直接启动。"""
+        # DS-010：Dock 第一个「应用」图标改为打开自研 Launchpad（界面与固定项不变）
+        if app_id == "xfce4-appfinder":
+            CORE.open_launchpad()
+            return
+        dm = CORE.dock_manager
+        wins = dm.windows_for(app_id) if dm else []
+        if not wins:
+            self.launch(app_id)
+            return
+        m = Gtk.Menu()
+        for w in wins[:12]:
+            it = Gtk.MenuItem(label="%s%s" % (w.get("title") or app_id,
+                                              "  ●" if w.get("active") else ""))
+            try:
+                wid = int(w["id"], 16)
+            except Exception:
+                wid = 0
+            it.connect("activate", lambda _w, x=wid: X.activate(x))
+            m.append(it)
+        m.append(Gtk.SeparatorMenuItem())
+        it = Gtk.MenuItem(label="新建窗口")
+        it.connect("activate", lambda *_: self.launch(app_id))
+        m.append(it)
+        self._popup(m, button)
 
     # ---------- 1.15.3：装完软件自动出现图标（DS-003 改由 AppRegistry 签名驱动） ----------
     @staticmethod
@@ -287,10 +397,13 @@ class Dock(Gtk.Window):
 
     def rebuild_launchers(self):
         """清掉图标行与分隔条，按当前固定应用重排；窗口按钮行一起换新的。"""
+        self._pin_btns = {}
+        self._pin_dots = {}
         for child in list(self.box.get_children()):
             self.box.remove(child)
         for app_id, label, icon in pinned_apps():
             self.add_launcher(app_id, label, icon)
+        self._update_pin_indicators()
         self.box.pack_start(self.sep, False, False, 0)
         self.box.pack_start(self.winbox, False, False, 0)
         self.box.show_all()
@@ -394,15 +507,24 @@ class Dock(Gtk.Window):
     def add_launcher(self, app_id, label, png):
         btn = Gtk.Button()
         btn.get_style_context().add_class("dockbtn")
+        btn.get_style_context().add_class("dockpin")
         btn.set_relief(Gtk.ReliefStyle.NONE)
         btn.set_tooltip_text(label)
         img = self._png_image(png)
         if img is None:
             img = Gtk.Image.new_from_icon_name("application-x-executable", Gtk.IconSize.DIALOG)
             img.set_pixel_size(ICON)
-        btn.add(img)
-        btn.connect("clicked", lambda *_: self.launch(app_id))
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        vb.pack_start(img, False, False, 0)
+        dot = Gtk.Label()
+        dot.set_markup('<span foreground="#F88825" size="6000">\u25cf</span>')
+        dot.set_no_show_all(True)
+        vb.pack_start(dot, False, False, 0)
+        btn.add(vb)
+        btn.connect("clicked", lambda b, a=app_id: self._on_launcher_clicked(a, b))
         self.box.pack_start(btn, False, False, 0)
+        self._pin_btns[app_id] = btn
+        self._pin_dots[app_id] = dot
 
     @staticmethod
     def launch(app_id):
@@ -416,14 +538,18 @@ class Dock(Gtk.Window):
 
     # ---------- 窗口 ----------
     def refresh_windows(self):
-        """DS-001：窗口状态由 Core 的 WindowSource 轮询并发 WINDOWS_CHANGED 事件，
-        签名不变时不重建 UI；命令执行全在 Integration 层。"""
+        """DS-009：只消费 WindowTracker 的内存快照，签名不变不重建 UI。
+
+        事件驱动：tracker 发 WINDOWS_CHANGED → _idle_refresh → 本函数；
+        不再在 UI 定时器里执行 xprop，也不再自己触发 tick（避免事件递归）。
+        """
         try:
-            changed, wins = CORE.poll_windows()
+            wins = CORE.tracker_windows()
             sig = CORE.windows.signature(wins)
-            if changed or sig != self._win_sig:
+            if sig != self._win_sig:
                 self._win_sig = sig
                 self.rebuild_windows(wins)
+            self._update_pin_indicators()
             self.autofit(wins)
         except Exception:
             log("refresh fail", traceback.format_exc())

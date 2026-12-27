@@ -157,7 +157,8 @@ def run_out(args):
 # DS-001：窗口枚举与 IGNORE_TYPES 由 lds.integration.x11.WindowSource 统一提供，
 # 这里只保留同名入口，供菜单 / 排列 / 刷新逻辑继续调用。
 def list_windows():
-    return CORE.windows.list_windows()
+    """DS-009：改用 WindowTracker 的内存快照（事件驱动），菜单/排列不再执行 xprop。"""
+    return CORE.tracker_windows()
 
 
 # WM_CLASS 片段 → 中文应用名（顶栏显示真实应用名，不用窗口标题）
@@ -314,9 +315,17 @@ class MenuBar(Gtk.Window):
         self.connect("destroy", Gtk.main_quit)
 
         self._tick()
-        GLib.timeout_add(1500, self._refresh)
+        # DS-009：窗口状态由 tracker 事件驱动；顶栏只留低频兜底刷新
+        # （网络/电池/时钟，均无 shell 子进程），并驱动 X11 事件队列。
+        CORE.events.subscribe(lds_ev.WINDOWS_CHANGED, self._on_windows_changed)
+        CORE.events.subscribe(lds_ev.WINDOW_ACTIVATED, self._on_windows_changed)
+        CORE.events.subscribe(lds_ev.WORKSPACE_CHANGED, self._on_windows_changed)
+        GLib.timeout_add(250, self._core_tick)
+        GLib.timeout_add_seconds(5, self._refresh)
         GLib.timeout_add(1000, self._tick)
-        log("start scale=%.2f bar=%d" % (SCALE, BAR_H))
+        self._refresh()
+        log("start scale=%.2f bar=%d tracker=%s"
+            % (SCALE, BAR_H, CORE.tracker.mode if CORE.tracker else "none"))
 
     def _make_clock(self):
         self.clock = Gtk.Label(label="")
@@ -440,6 +449,14 @@ class MenuBar(Gtk.Window):
             it = Gtk.MenuItem(label=text)
             it.connect("activate", lambda _w, k=key: self._req(k))
             m.append(it)
+        m.append(Gtk.SeparatorMenuItem())
+        # DS-010/011：自研应用启动器与窗口概览入口
+        lp = Gtk.MenuItem(label="应用启动器")
+        lp.connect("activate", lambda *_: CORE.open_launchpad())
+        m.append(lp)
+        ov = Gtk.MenuItem(label="窗口概览")
+        ov.connect("activate", lambda *_: CORE.open_overview())
+        m.append(ov)
         m.append(Gtk.SeparatorMenuItem())
         for text, cmd in (("系统设置", ["xfce4-settings-manager"]),
                           ("软件商城", ["/root/store.sh", "synaptic"]),
@@ -595,7 +612,22 @@ class MenuBar(Gtk.Window):
             log("launch fail", exe, r.reason)
         return False
 
-    # ---------- 刷新 ----------
+    # ---------- 刷新（DS-009 事件驱动） ----------
+    def _core_tick(self):
+        try:
+            CORE.tracker_tick()
+        except Exception:
+            log("core tick fail", traceback.format_exc())
+        return True
+
+    def _on_windows_changed(self, name, **payload):
+        GLib.idle_add(self._idle_refresh)
+        return None
+
+    def _idle_refresh(self):
+        self._refresh()
+        return False
+
     def _refresh(self):
         try:
             wins = list_windows()

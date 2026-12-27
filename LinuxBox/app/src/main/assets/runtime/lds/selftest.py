@@ -22,7 +22,12 @@ from .integration.hostbridge import HostBridgeAdapter
 from .integration.distro import (DistroAdapter, _flavor_from_os_release,
                                 _flavor_from_system)
 from .integration.xfce import XfceAdapter
-from .integration.x11 import X11Adapter, WindowSource
+from .integration.x11 import (X11Adapter, WindowSource, EWMHReader,
+                              STRUCTURE_EVENT_TYPES, ROOT_WATCH_ATOMS, WINDOW_WATCH_ATOMS)
+from .windowtracker import WindowTracker
+from .workspaces import WorkspaceManager
+from .dockmanager import DockManager
+from .core import UI_SCRIPTS
 
 PASS = []
 FAIL = []
@@ -228,6 +233,236 @@ def test_core(d):
     c.shutdown()
 
 
+# ---------------- DS-008～DS-011 ----------------
+class _FakeReader(object):
+    """给 WindowTracker 注入可控的 EWMH 快照，验证纯差分逻辑（无需 X11）。"""
+    mode = "fake"
+    fallback_count = 0
+    read_count = 0
+
+    def __init__(self, seq):
+        self.seq = list(seq)
+
+    def snapshot(self):
+        self.read_count += 1
+        return (self.seq.pop(0) if self.seq
+                else ([], {"active_id": "", "current_desktop": 0,
+                           "desktop_count": 2, "desktop_names": []}))
+
+
+def _win(i, **kw):
+    d = {"id": "0x%x" % i, "title": "w%d" % i, "cls": "xterm", "active": False,
+         "minimized": False, "maximized": False, "fullscreen": False,
+         "desktop": 0, "pid": 100 + i, "app_id": "", "icon": "", "type": ""}
+    d.update(kw)
+    return d
+
+
+def _meta(**kw):
+    m = {"active_id": "", "current_desktop": 0, "desktop_count": 2,
+         "desktop_names": ["主桌面", "工作区 2"]}
+    m.update(kw)
+    return m
+
+
+def test_windowtracker():
+    seq = [
+        ([], _meta()),
+        ([_win(1, active=True)], _meta(active_id="0x1")),
+        ([_win(1, active=True), _win(2)], _meta(active_id="0x1")),
+        ([_win(1, minimized=True), _win(2, active=True)], _meta(active_id="0x2")),
+        ([_win(1), _win(2, active=True)], _meta(active_id="0x2", current_desktop=1)),
+        ([_win(2, active=True)], _meta(active_id="0x2", current_desktop=1)),
+    ]
+    bus = ev.EventBus()
+    seen = []
+    for n in (ev.WINDOW_CREATED, ev.WINDOW_DESTROYED, ev.WINDOW_ACTIVATED,
+              ev.WINDOW_MINIMIZED, ev.WINDOW_RESTORED, ev.WINDOWS_CHANGED,
+              ev.WORKSPACE_CHANGED):
+        bus.subscribe(n, lambda name, **kw: seen.append((name, kw)))
+    t = WindowTracker(None, None, None, bus)
+    t.reader = _FakeReader(seq)
+    t.start()
+    for _ in range(5):
+        t.snapshot()
+    names = [n for n, _ in seen]
+    eq("tracker/created", names.count(ev.WINDOW_CREATED), 2)
+    eq("tracker/destroyed", names.count(ev.WINDOW_DESTROYED), 1)
+    eq("tracker/activated", names.count(ev.WINDOW_ACTIVATED), 2)
+    eq("tracker/minimized", names.count(ev.WINDOW_MINIMIZED), 1)
+    eq("tracker/restored", names.count(ev.WINDOW_RESTORED), 1)
+    eq("tracker/workspace", names.count(ev.WORKSPACE_CHANGED), 1)
+    eq("tracker/windows_changed", names.count(ev.WINDOWS_CHANGED), 5)
+    st = t.state()
+    eq("tracker/mode polling fallback", st["mode"], "polling")
+    eq("tracker/active id", st["active_id"], "0x2")
+    eq("tracker/workspace name", st["workspace"]["name"], "工作区 2")
+    eq("tracker/windows bounded", st["windows"], 1)
+    eq("tracker/watched bounded", st["watched"], 0)
+    check("tracker/no unbounded cache", st["watched"] <= 256 and st["windows"] <= 256)
+    # 事件相关性判定：无关 root 属性不触发快照，结构/相关属性触发
+    check("tracker/relevant structure", t._relevant([{"type": 17, "atom_name": ""}]))
+    check("tracker/relevant atom", t._relevant([{"type": 28, "atom_name": "_NET_ACTIVE_WINDOW"}]))
+    check("tracker/ignore unrelated",
+          not t._relevant([{"type": 28, "atom_name": "_NET_SOME_UNRELATED_ATOM"}]))
+    check("tracker/watch atoms", "_NET_WM_STATE" in WINDOW_WATCH_ATOMS
+          and "_NET_ACTIVE_WINDOW" in ROOT_WATCH_ATOMS and 17 in STRUCTURE_EVENT_TYPES)
+    # X11 事件队列不可用时 tick 不产生状态变化、不抛异常
+    check("tracker/tick polling no crash", isinstance(t.tick(), bool))
+
+
+def test_dockmanager(d):
+    from . import core as core_mod
+    core_mod._instance = None
+    c = core_mod.get_core(conf_dir=d)
+    dm = c.dock_manager
+    check("dockmgr/module ok", dm is not None)
+    st0 = dm.state.as_dict()
+    check("dockmgr/state keys", all(k in st0 for k in
+                                    ("pinned", "running", "active", "app_windows", "layout", "version")))
+    check("dockmgr/subscriptions", dm.subscriptions == len(dm.SUBSCRIBED))
+    check("dockmgr/no process scan", not dm.diagnostics()["scans_processes"]
+          and not dm.diagnostics()["shell_commands"])
+    bus = c.events
+    seen = []
+    bus.subscribe(ev.DOCK_STATE_CHANGED, lambda n, **kw: seen.append(kw.get("state")))
+    w1 = _win(1, app_id="lb-term", active=True)
+    w2 = _win(2, app_id="lb-term")
+    w3 = _win(3, app_id="lb-files")
+    bus.publish(ev.WINDOWS_CHANGED, windows=[w1, w2, w3])
+    st = dm.state.as_dict()
+    check("dockmgr/running apps", set(st["running"]) == {"lb-term", "lb-files"}, str(st["running"]))
+    eq("dockmgr/active app", st["active"], "lb-term")
+    eq("dockmgr/appwindows grouped", len(st["app_windows"]["lb-term"]), 2)
+    check("dockmgr/is_running", dm.is_running("lb-term") and not dm.is_running("nope"))
+    check("dockmgr/is_active", dm.is_active("lb-term") and not dm.is_active("lb-files"))
+    eq("dockmgr/windows_for", len(dm.windows_for("lb-term")), 2)
+    check("dockmgr/state published", len(seen) >= 1 and seen[-1]["version"] >= st["version"] - 1)
+    bus.publish(ev.WINDOWS_CHANGED, windows=[])
+    check("dockmgr/clears on empty", dm.state.running == [] and dm.state.active == "")
+    c.shutdown()
+
+
+def test_workspaces(d):
+    from . import core as core_mod
+    core_mod._instance = None
+    c = core_mod.get_core(conf_dir=d)
+    wm = c.workspaces
+    check("workspaces/module ok", wm is not None)
+    st = wm.state()
+    check("workspaces/state", "current" in st and "count" in st and "names" in st)
+    check("workspaces/names padded", len(wm.names()) >= int(st["count"]))
+    check("workspaces/reject negative", wm.switch(-1) is False)
+    check("workspaces/reject overflow", wm.switch(9999) is False)
+    check("workspaces/manager is xfwm4", "xfwm4" in wm.diagnostics()["manager"])
+    c.shutdown()
+
+
+def test_x11_event_api():
+    x = X11Adapter()
+    # 无 X display 的环境里所有新方法必须安全降级，不抛异常
+    check("x11/event api flags", isinstance(x.events_ok, bool) and isinstance(x.props_ok, bool))
+    check("x11/drain safe", isinstance(x.drain(), list))
+    # 真机有 X display 时 XNextEvent 是阻塞调用；适配器必须先查 XPending 立即返回，
+    # 否则自检会把 startdock.sh（进而整个桌面启动）卡死。这里显式验证非阻塞契约。
+    eq("x11/next_event nonblocking", x.next_event(), None)
+    # 绝不能用无效 window id 触发 BadWindow：Xlib 默认 handler 会 exit(1)。
+    # 用 root 验证安全路径，同时确认自定义 error handler 已装（真机长期运行的必要条件）。
+    check("x11/get_property safe",
+          isinstance(x.get_property(x.root, "_NET_ACTIVE_WINDOW"), tuple))
+    check("x11/error handler installed",
+          isinstance(x.error_handler_installed, bool)
+          and (not x.props_ok or x.error_handler_installed))
+    check("x11/root_property safe", isinstance(x.root_property("_NET_CLIENT_LIST"), tuple))
+    check("x11/set_desktop safe", isinstance(x.set_current_desktop(0), bool))
+    check("x11/watch_window safe", isinstance(x.watch_window(1), bool))
+    r = EWMHReader(None, CommandAdapter())
+    eq("ewmh/fallback mode", r.mode, "xprop")
+    check("ewmh/snapshot safe", isinstance(r.snapshot(), tuple))
+
+
+def test_config_external(d):
+    a = DesktopConfig(d)
+    b = DesktopConfig(d)     # 模拟另一个进程持有自己的缓存
+    a.set("dock", "pinned", ["lb-term"])
+    eq("config/external change visible", b.get("dock", "pinned"), ["lb-term"])
+    b.set("launcher", "favorites", ["lb-files"])
+    eq("config/external reverse", a.get("launcher", "favorites"), ["lb-files"])
+    check("config/stamp updated", a._stamps["dock"] == a._stamp("dock"))
+
+
+def test_ui_actions(d):
+    """验证 Core.open_ui 的 argv 构造与单实例判断，不真正启动进程。"""
+    from . import core as core_mod
+    core_mod._instance = None
+    c = core_mod.get_core(conf_dir=d)
+    check("ui/scripts map", sorted(UI_SCRIPTS.keys()) == ["launchpad", "overview"])
+    eq("ui/missing script", c.open_ui("not-a-ui"), None)
+    eq("ui/missing asset", c.open_ui("launchpad"), None)   # 临时目录里还没有脚本
+    script = os.path.join(d, UI_SCRIPTS["launchpad"])
+    write(script, "# fake ui\n")
+    calls = []
+    original = c.launcher.launch_argv
+
+    def fake_launch_argv(argv, reason="ui-action"):
+        calls.append((list(argv), reason))
+        return LaunchResult(ok=True, pid=424242, argv=list(argv))
+
+    c.launcher.launch_argv = fake_launch_argv
+    try:
+        r = c.open_ui("launchpad")
+        check("ui/launch ok", r is not None and r.ok)
+        eq("ui/argv构造", calls[-1][0], [c.commands.available("python3") or "python3", script])
+        check("ui/reason", calls[-1][1] == "lds-open-launchpad")
+        pidf = os.path.join(d, ".launchpad.pid")
+        check("ui/pid file", os.path.isfile(pidf)
+              and open(pidf).read().split()[0] == "424242")
+        # 单例：pid 文件指向一个确实在跑的 UI 进程时不再启动。
+        # _ui_alive 在 Linux 容器里读 /proc/<pid>/cmdline（伪造 pid 会被正确识破），
+        # 在 Windows 上回退 os.kill(pid,0)，所以这里直接替换判定函数测 open_ui 的契约。
+        with open(pidf, "w") as f:
+            f.write("424242 %.0f" % time.time())
+        c._ui_last_open["launchpad"] = 0     # 跳过进程内节流，专测 pid 单例分支
+        alive = c._ui_alive
+        c._ui_alive = lambda pid, script: True
+        try:
+            eq("ui/single instance", c.open_ui("launchpad"), None)
+        finally:
+            c._ui_alive = alive
+        eq("ui/no second spawn", len(calls), 1)
+        write(os.path.join(d, UI_SCRIPTS["overview"]), "# fake ui\n")
+        r2 = c.open_ui("overview")
+        check("ui/overview launch", r2 is not None and r2.ok)
+        eq("ui/overview argv", calls[-1][0][-1], os.path.join(d, UI_SCRIPTS["overview"]))
+    finally:
+        c.launcher.launch_argv = original
+        c.shutdown()
+
+
+def test_launchpad_logic(d, apps_dir):
+    """Launchpad 的分类/搜索/收藏/固定：只用本地索引与配置系统，无 GTK。"""
+    cfg = DesktopConfig(d)
+    reg = AppRegistry(d, search_dirs=[apps_dir])
+    cats = reg.by_category()
+    check("launchpad/categories", "系统" in cats or len(cats) > 0)
+    hits = reg.search("终端", fields=["name", "comment", "exec", "categories"])
+    check("launchpad/search", any(e.app_id == "lb-term" for e in hits))
+    cfg.set("launcher", "recent", ["lb-term"])
+    cfg.set("launcher", "favorites", ["lb-files"])
+    eq("launchpad/recent", cfg.get("launcher", "recent"), ["lb-term"])
+    eq("launchpad/favorites", cfg.get("launcher", "favorites"), ["lb-files"])
+    # 模拟固定到 Dock：pinned 为空时以默认固定项为基础，再写入
+    base = cfg.get("dock", "pinned", []) or reg.default_pinned()
+    ids = list(base)
+    if "lb-term" not in ids:
+        ids.append("lb-term")
+    cfg.set("dock", "pinned", ids, publish=lambda **kw: None)
+    eq("launchpad/pin to dock", cfg.get("dock", "pinned"), ids)
+    ids2 = [a for a in ids if a != "lb-term"]
+    cfg.set("dock", "pinned", ids2)
+    eq("launchpad/unpin", cfg.get("dock", "pinned"), ids2)
+
+
 def main():
     tmp = tempfile.mkdtemp(prefix="lds-selftest-")
     d = os.path.join(tmp, "conf")
@@ -244,6 +479,13 @@ def main():
         test_eventbus()
         test_integration(d, cache_dir)
         test_core(d)
+        test_windowtracker()
+        test_x11_event_api()
+        test_config_external(d)
+        test_dockmanager(d)
+        test_workspaces(d)
+        test_ui_actions(d)
+        test_launchpad_logic(d, apps_dir)
         # 真机：LDS_SELFTEST_REAL=1 时对真实 .desktop 索引做只读验证（不启动进程）
         if os.environ.get("LDS_SELFTEST_REAL") == "1":
             from . import core as core_mod
@@ -256,6 +498,30 @@ def main():
                                "launchable": real.launcher.launchable(a),
                                "argv": real.launcher.build_argv(a)})
             diag["pinned_preview"] = pinned
+            # DS-008～011 真机诊断（只读，不启动任何 UI 进程）
+            tr = real.tracker
+            dm = real.dock_manager
+            wm = real.workspaces
+            diag["tracker"] = tr.state() if tr else {}
+            diag["dock_manager"] = dm.diagnostics() if dm else {}
+            diag["workspaces"] = wm.diagnostics() if wm else {}
+            ui = dict((n, os.path.isfile(os.path.join(real.conf_dir, fn)))
+                      for n, fn in UI_SCRIPTS.items())
+            ui["lds_ui_common.py"] = os.path.isfile(
+                os.path.join(real.conf_dir, "lds_ui_common.py"))
+            diag["ui_assets"] = ui
+            # 真机 Python 版本下校验 UI 脚本语法（py_compile 不 import gi，不启动进程）
+            import py_compile
+            compiled = {}
+            for n, fn in list(UI_SCRIPTS.items()) + [("lds_ui_common", "lds_ui_common.py")]:
+                p = os.path.join(real.conf_dir, fn)
+                try:
+                    py_compile.compile(p, cfile=os.path.join(d, "uic-" + n + ".pyc"),
+                                       doraise=True)
+                    compiled[n] = "ok"
+                except Exception as e:
+                    compiled[n] = "error:" + type(e).__name__
+            diag["ui_compile"] = compiled
             skip_note = ""
             # REAL 模式只在真实 Linux 容器里校验索引；开发机没有 /usr/share/applications
             if os.path.isdir("/usr/share/applications"):
@@ -264,6 +530,19 @@ def main():
                 check("real/pinned all launchable",
                       len(pinned) > 0 and all(p["launchable"] and p["argv"] for p in pinned),
                       "pinned=%d" % len(pinned))
+                check("real/ui assets present", all(ui.values()), str(ui))
+                check("real/ui scripts compile",
+                      all(v == "ok" for v in compiled.values()), str(compiled))
+                check("real/tracker mode", bool(tr) and tr.mode in ("events", "polling"),
+                      tr.mode if tr else "none")
+                check("real/tracker reader", bool(tr) and tr.reader.mode in ("ctypes", "xprop"),
+                      tr.reader.mode if tr else "none")
+                check("real/x11 event api", bool(real.x11)
+                      and isinstance(real.x11.events_ok, bool)
+                      and isinstance(real.x11.props_ok, bool))
+                check("real/dock manager", bool(dm) and dm.subscriptions == len(dm.SUBSCRIBED),
+                      dm.subscriptions if dm else 0)
+                check("real/workspaces", bool(wm) and int(wm.state().get("count") or 1) >= 1)
             else:
                 skip_note = "REAL: 无 .desktop 目录，跳过真实索引检查（非容器环境）\n"
                 diag["real_index_check"] = "skipped: no /usr/share/applications"

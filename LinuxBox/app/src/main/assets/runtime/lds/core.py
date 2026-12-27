@@ -22,8 +22,14 @@ from .integration.xfce import XfceAdapter
 from .appregistry import AppRegistry
 from .launcher import ApplicationLauncher
 from .status import StatusProvider
+from .windowtracker import WindowTracker
+from .workspaces import WorkspaceManager
+from .dockmanager import DockManager
 
 _instance = None
+
+# DS-010/011：按需启动的 LDS UI 进程（由 Integration 层 spawn，UI 不自己执行命令）
+UI_SCRIPTS = {"launchpad": "launchpad.py", "overview": "overview.py"}
 
 
 def shell_log(conf_dir=None):
@@ -63,6 +69,10 @@ class DesktopShellCore(object):
         self.app_registry = None
         self.launcher = None
         self.status_provider = None
+        self.tracker = None
+        self.workspaces = None
+        self.dock_manager = None
+        self._ui_last_open = {}
 
     def _module(self, name, factory):
         try:
@@ -92,20 +102,111 @@ class DesktopShellCore(object):
             lambda: AppRegistry(self.conf_dir, self.commands, self.log))
         self.launcher = self._module("launcher", lambda: ApplicationLauncher(self))
         self.status_provider = self._module("status", lambda: StatusProvider(self, self.log))
+        # DS-008：事件驱动窗口跟踪。构造里就选好 root 事件掩码，装配失败自动降级。
+        self.tracker = self._module(
+            "tracker",
+            lambda: WindowTracker(self.x11, self.commands, self.app_registry,
+                                  self.events, self.config, self.log))
+        self.workspaces = self._module(
+            "workspaces", lambda: WorkspaceManager(self.tracker, self.x11,
+                                                   self.events, self.log))
+        self.dock_manager = self._module("dock_manager", lambda: DockManager(self, self.log))
+        if self.tracker:
+            self.tracker.start()
         self.initialized = True
         self.log("core initialized", "v" + self.version,
-                 "degraded=", [k for k, v in self.modules.items() if not v["ok"]])
+                 "degraded=", [k for k, v in self.modules.items() if not v["ok"]],
+                 "tracker=", self.tracker.state()["mode"] if self.tracker else "none")
         return self.status()
 
     # ---------- UI 便捷接口 ----------
     def poll_windows(self):
-        """UI 唯一获取窗口状态入口；变化才返回 True。"""
+        """兼容入口：优先用事件驱动 tracker（内部已发布差分事件）。"""
+        if self.tracker is not None:
+            return self.tracker.tick(), self.tracker.windows
         if self.windows is None:
             return False, []
         changed, wins = self.windows.poll()
         if changed:
             self.events.publish(ev.WINDOWS_CHANGED, windows=wins)
         return changed, wins
+
+    def tracker_tick(self):
+        """UI 的 GLib 低频定时器只调这里；没有 X11 事件时不产生任何子进程。"""
+        if self.tracker is None:
+            return False
+        return self.tracker.tick()
+
+    def tracker_windows(self):
+        return self.tracker.windows if self.tracker else []
+
+    def dock_state(self):
+        return self.dock_manager.snapshot() if self.dock_manager else {}
+
+    # ---------- DS-010/011：按需 UI 进程 ----------
+    @staticmethod
+    def _ui_alive(pid, script):
+        """用 /proc/<pid>/cmdline 确认 pid 确实是我们的 UI 脚本，避免 pid 复用误判。"""
+        if pid <= 0:
+            return False
+        try:
+            with open("/proc/%d/cmdline" % pid, "rb") as f:
+                return script.encode("utf-8") in f.read(4096)
+        except Exception:
+            try:
+                os.kill(pid, 0)
+                return True
+            except Exception:
+                return False
+
+    def open_ui(self, name):
+        """启动一个 LDS UI 进程；同名实例已存在时直接返回 None（不重复开窗）。
+
+        argv 只含 python3 + 脚本路径，经 ApplicationLauncher → CommandAdapter.spawn
+        （shell=False）。UI 脚本自己负责写/删 pid 文件，退出不影响 Runtime。
+        """
+        fn = UI_SCRIPTS.get(name)
+        if not fn:
+            return None
+        path = os.path.join(self.conf_dir, fn)
+        if not os.path.isfile(path):
+            self.log("open_ui missing", fn)
+            return None
+        pidf = os.path.join(self.conf_dir, "." + name + ".pid")
+        # 进程内节流：触控连点不会开出多个面板
+        now = time.time()
+        if now - self._ui_last_open.get(name, 0) < 1.5:
+            return None
+        try:
+            parts = open(pidf, "r", encoding="utf-8").read().strip().split()
+            old = int(parts[0])
+            ts = float(parts[1]) if len(parts) > 1 else 0.0
+            # 超过 5 分钟的残留 pid 文件不再信任（进程崩溃没删文件时可自愈）
+            if (not ts or now - ts < 300) and self._ui_alive(old, fn):
+                return None
+        except Exception:
+            pass
+        py = self.commands.available("python3") if self.commands else None
+        r = self.launcher.launch_argv([py or "python3", path],
+                                      reason="lds-open-" + name)
+        if r is not None and r.ok:
+            self._ui_last_open[name] = now
+            try:
+                with open(pidf, "w", encoding="utf-8") as f:
+                    f.write("%d %.0f" % (r.pid, now))
+            except Exception:
+                pass
+            self.events.publish(
+                ev.UI_OPEN_LAUNCHPAD if name == "launchpad" else ev.UI_OPEN_OVERVIEW,
+                pid=r.pid, argv=[py or "python3", path])
+            self.log("open_ui", name, "pid=", r.pid)
+        return r
+
+    def open_launchpad(self):
+        return self.open_ui("launchpad")
+
+    def open_overview(self):
+        return self.open_ui("overview")
 
     def launch(self, app_id, uris=None):
         if self.launcher is None:
@@ -132,6 +233,8 @@ class DesktopShellCore(object):
             "config": self.config.status() if self.config else {},
             "apps": len(self.app_registry.apps()) if self.app_registry else 0,
             "x11": bool(self.x11 and self.x11.ok),
+            "x11_events": bool(self.x11 and self.x11.events_ok),
+            "tracker_mode": self.tracker.mode if self.tracker else "none",
             "distro": self.distro.flavor() if self.distro else "unknown",
             "events": self.events.published,
         }
@@ -153,6 +256,34 @@ class DesktopShellCore(object):
             d["display"] = self.host_bridge.get_host_info() if self.host_bridge else {}
         except Exception as e:
             d["display"] = {"error": str(e)}
+        try:
+            d["tracker"] = self.tracker.state() if self.tracker else {}
+        except Exception as e:
+            d["tracker"] = {"error": str(e)}
+        try:
+            d["workspaces"] = self.workspaces.diagnostics() if self.workspaces else {}
+        except Exception as e:
+            d["workspaces"] = {"error": str(e)}
+        try:
+            d["dock_manager"] = self.dock_manager.diagnostics() if self.dock_manager else {}
+        except Exception as e:
+            d["dock_manager"] = {"error": str(e)}
+        try:
+            d["eventbus"] = {"published": self.events.published,
+                             "subscribers": self.events.subscribers(),
+                             "errors": len(self.events.errors)}
+        except Exception as e:
+            d["eventbus"] = {"error": str(e)}
+        try:
+            d["x11_adapter"] = {
+                "ok": bool(self.x11 and self.x11.ok),
+                "events_ok": bool(self.x11 and self.x11.events_ok),
+                "props_ok": bool(self.x11 and self.x11.props_ok),
+                "error_handler": bool(self.x11 and self.x11.error_handler_installed),
+                "x_errors": self.x11._x_errors if self.x11 else 0,
+            }
+        except Exception as e:
+            d["x11_adapter"] = {"error": str(e)}
         return d
 
     def shutdown(self):
