@@ -8,7 +8,11 @@ import com.linuxbox.app.Config;
 import com.linuxbox.app.OsFlavor;
 import com.linuxbox.app.backend.ProotBackend;
 import com.linuxbox.app.backend.RuntimeBackend;
+import com.linuxbox.app.backend.StopProbe;
 
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.Locale;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -38,6 +42,12 @@ import java.util.concurrent.atomic.AtomicReference;
  *     快速连点不会拉起多个桌面。
  *   - 所有回调（onLog / onProgress / onTick / onFinished）由主线程 Handler 派发，
  *     界面层可以直接更新 View；RuntimeManager 只持有 ApplicationContext，不持有 Activity。
+ *
+ * 1.35.0 / RT-002（停止失败状态一致性）：
+ *   - stop / stopAll 必须在「停止命令成功 + 端口关闭 + 实际活进程复检干净」后才置 STOPPED；
+ *     否则置 ERROR、保留 Config.runningFlavor()、写 files/linux/logs/stop-diagnostics.txt。
+ *   - recover() 与 ERROR 状态下的 start() 都会先重新检查实际进程并彻底清理，
+ *     确认干净后才继续，避免残留 proot / VNC 与新会话冲突。
  *
  * 1.34.0 只有 ProotBackend；VM Backend 后续按设备能力接入。
  */
@@ -303,9 +313,15 @@ public final class RuntimeManager {
             }
         } catch (Exception e) {
             String m = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
-            setState(c, op, RuntimeState.FAILED, "exception", m);
-            RuntimeLog.write(c, op.sid, "runtime", op.kind + " exception: " + m);
-            r = RuntimeResult.fail(RuntimeResult.EXCEPTION, "exception", m, op.sid, elapsed(t0));
+            if ("stop".equals(op.kind) || "stopAll".equals(op.kind)) {
+                stopFailure(c, op, t0, false, null, Config.runningFlavor(), "停止过程异常：" + m);
+                r = new RuntimeResult(false, RuntimeResult.STOP_FAILED, RuntimeState.ERROR,
+                        "stop", m, op.sid, elapsed(t0));
+            } else {
+                setState(c, op, RuntimeState.FAILED, "exception", m);
+                RuntimeLog.write(c, op.sid, "runtime", op.kind + " exception: " + m);
+                r = RuntimeResult.fail(RuntimeResult.EXCEPTION, "exception", m, op.sid, elapsed(t0));
+            }
         }
         finish(c, op, t0, r);
     }
@@ -358,6 +374,9 @@ public final class RuntimeManager {
         long t0 = System.currentTimeMillis();
         RuntimeConfig cfg = op.cfg;
         RuntimeListener lsn = op.fanout;
+        // 先取入口状态：下面 setState(PREPARING) 会覆盖 ERROR，
+        // 必须先记下「是否从上一次停止失败恢复」（RT-002）
+        final boolean fromError = (state == RuntimeState.ERROR);
         setState(c, op, RuntimeState.PREPARING, "prepare",
                 "进入 " + cfg.flavorId + " · " + cfg.wantedGeometry());
         log(c, op, "start " + cfg + " forceFresh=" + forceFresh + " op#" + op.id);
@@ -365,6 +384,43 @@ public final class RuntimeManager {
         try {
             if (isCancelled(op)) {
                 return cancelledResult(c, op, t0);
+            }
+            // 1.35.0（RT-002）：上次停止失败留下 ERROR 时，启动前重新检查并清理实际残留，
+            // 不能只看 5901 端口就复用旧桌面，也不能带着残留进程直接 launch
+            if (fromError) {
+                StopProbe pre = BACKEND.probeStopState(c, false);
+                log(c, op, "start from ERROR pre-probe " + pre.toText());
+                if (!pre.clean()) {
+                    setState(c, op, RuntimeState.RECOVERING, "recover-before-start", "启动前清理上次停止残留");
+                    for (int round = 1; round <= 3; round++) {
+                        if (isCancelled(op)) {
+                            return cancelledResult(c, op, t0);
+                        }
+                        BACKEND.stopProcesses(c, false);
+                        BACKEND.killOrphans(c);
+                        BACKEND.killStaleDesktopSessions(c);
+                        BACKEND.waitPort(false, 2, null, op.cancelled);
+                        if (isCancelled(op)) {
+                            return cancelledResult(c, op, t0);
+                        }
+                        StopProbe p = BACKEND.probeStopState(c, false);
+                        log(c, op, "start cleanup round#" + round + " " + p.toText());
+                        if (p.clean()) {
+                            BACKEND.clearLocks(c);
+                            break;
+                        }
+                        if (round == 3) {
+                            return stopFailure(c, op, t0, false, p, Config.runningFlavor(),
+                                    "启动前清理残留失败，无法安全启动");
+                        }
+                    }
+                } else {
+                    BACKEND.clearLocks(c);
+                    Config.setRunningFlavor("");
+                    Config.savePrefs(c);
+                }
+                setState(c, op, RuntimeState.PREPARING, "prepare",
+                        "进入 " + cfg.flavorId + " · " + cfg.wantedGeometry());
             }
             if (!BACKEND.isAvailable(c)) {
                 setState(c, op, RuntimeState.FAILED, "prepare", "proot 运行时缺失");
@@ -465,11 +521,29 @@ public final class RuntimeManager {
 
             if (staleGeom) {
                 // 1.15.2：旧 X 还在时绝不能把新分辨率记成"已应用"
+                // 1.35.0（RT-002）：停止旧桌面失败按 ERROR 处理并落诊断，不清 runningFlavor
+                StopProbe probe = BACKEND.probeStopState(c, false);
+                writeStopDiagnostics(c, op, t0, true, probe, Config.runningFlavor(),
+                        "旧桌面进程没能退出，分辨率仍是旧的");
                 emit(c, op, "runtime", "✗ 旧桌面进程没能退出，分辨率仍是旧的");
-                setState(c, op, RuntimeState.FAILED, "stop-old", "旧桌面仍在运行，新几何未应用");
+                setState(c, op, RuntimeState.ERROR, "stop-old", "旧桌面仍在运行，新几何未应用");
                 log(c, op, "stale geometry: port still open after stop attempts");
-                return RuntimeResult.fail(RuntimeResult.STALE_GEOMETRY,
+                return new RuntimeResult(false, RuntimeResult.STALE_GEOMETRY, RuntimeState.ERROR,
                         "stop-old", "旧桌面进程没能退出，分辨率仍是旧的", op.sid, elapsed(t0));
+            }
+
+            // 复用已在运行的桌面（同系统、同几何）前，必须复检实际桌面进程：
+            // 不能仅凭 5901 可连就判 RUNNING（RT-002：外部进程占端口 / 桌面进程全挂时不能假复用）
+            StopProbe reuseProbe = BACKEND.probeStopState(c, false);
+            log(c, op, "reuse pre-probe " + reuseProbe.toText());
+            if (!sameFlavor || reuseProbe.desktopResidual <= 0) {
+                String why = !sameFlavor
+                        ? "端口 5901 仍在监听，但运行的是 " + Config.runningFlavor() + " 而非 " + cfg.flavorId
+                        : "端口 5901 可连但查不到桌面进程";
+                writeStopDiagnostics(c, op, t0, true, reuseProbe, Config.runningFlavor(), why);
+                setState(c, op, RuntimeState.ERROR, "reuse-check", why + "，无法确认运行环境");
+                return new RuntimeResult(false, RuntimeResult.STOP_FAILED, RuntimeState.ERROR,
+                        "reuse-check", why + "，请先清理残留再试", op.sid, elapsed(t0));
             }
 
             // 复用已在运行的桌面（同系统、同几何）
@@ -512,8 +586,11 @@ public final class RuntimeManager {
             }
             BACKEND.clearLocks(c);
             if (BACKEND.portOpen()) {
-                setState(c, op, RuntimeState.FAILED, "stop-old", "旧桌面端口未能释放");
-                return RuntimeResult.fail(RuntimeResult.STALE_GEOMETRY,
+                StopProbe probe = BACKEND.probeStopState(c, false);
+                writeStopDiagnostics(c, op, t0, true, probe, Config.runningFlavor(),
+                        "重建前旧桌面端口未能释放");
+                setState(c, op, RuntimeState.ERROR, "stop-old", "旧桌面端口未能释放");
+                return new RuntimeResult(false, RuntimeResult.STALE_GEOMETRY, RuntimeState.ERROR,
                         "stop-old", "旧桌面还在运行，端口 5901 未能释放", op.sid, elapsed(t0));
             }
             setState(c, op, RuntimeState.STARTING, "launch", "按新几何启动桌面");
@@ -553,49 +630,118 @@ public final class RuntimeManager {
         }
     }
 
+    /**
+     * 1.35.0（RT-002）：停止会话。
+     *
+     * 判定顺序：停止命令执行成功 → 5901 关闭 → 实际活进程复检干净（StopProbe）。
+     * 只有三项都满足才置 STOPPED 并清 runningFlavor / X 锁；否则置 ERROR、
+     * 保留 runningFlavor 并落诊断文件，避免"假停止"导致下次启动与残留进程冲突。
+     */
     private RuntimeResult stopInternal(Context c, Op op) {
         long t0 = System.currentTimeMillis();
         boolean allSessions = op.allSessions;
+        String flavorBefore = Config.runningFlavor();
         setState(c, op, RuntimeState.STOPPING, "stop", allSessions ? "停止全部会话" : "停止桌面会话");
-        log(c, op, "stop allSessions=" + allSessions + " portOpen=" + BACKEND.portOpen() + " op#" + op.id);
+        log(c, op, "stop allSessions=" + allSessions + " portOpen=" + BACKEND.portOpen()
+                + " runningFlavor=" + (flavorBefore.isEmpty() ? "-" : flavorBefore) + " op#" + op.id);
+        boolean cmdOk = true;
+        StopProbe probe = null;
         try {
-            BACKEND.stopProcesses(c, allSessions);
-            BACKEND.clearLocks(c);
-            if (isCurrent(op)) {
-                Config.setRunningFlavor("");
-                Config.savePrefs(c);
-            }
-            boolean closed = BACKEND.waitPort(false, 2, null, op.cancelled);
-            if (!closed && !isCancelled(op)) {
-                // RT-003 / RT-007：再给一次机会，只针对桌面进程，不做全量误杀
-                BACKEND.stopProcesses(c, false);
-                closed = BACKEND.waitPort(false, 1, null, op.cancelled);
+            for (int round = 1; round <= 3; round++) {
+                if (isCancelled(op)) {
+                    return cancelledResult(c, op, t0);
+                }
+                boolean ok = BACKEND.stopProcesses(c, allSessions);
+                cmdOk = cmdOk && ok;
+                if (round >= 2) {
+                    // 第二轮起加清无主桌面组件与残留 start-desktop.sh 会话
+                    BACKEND.killOrphans(c);
+                    BACKEND.killStaleDesktopSessions(c);
+                }
+                BACKEND.waitPort(false, round == 3 ? 1 : 2, null, op.cancelled);
+                if (isCancelled(op)) {
+                    return cancelledResult(c, op, t0);
+                }
+                probe = BACKEND.probeStopState(c, allSessions);
+                log(c, op, "stop round#" + round + " cmdOk=" + ok + " " + probe.toText());
+                if (probe.clean()) {
+                    break;
+                }
             }
             if (isCancelled(op)) {
-                // 已被更新的操作取代：状态由新操作接管，这里不再写 STOPPED / FAILED
+                // 已被更新的操作取代：状态由新操作接管，这里不再写 STOPPED / ERROR
                 return cancelledResult(c, op, t0);
             }
-            if (closed) {
-                setState(c, op, RuntimeState.STOPPED, "stopped", "已停止，端口 5901 已释放");
+            if (probe != null && probe.clean()) {
+                BACKEND.clearLocks(c);
+                if (isCurrent(op)) {
+                    Config.setRunningFlavor("");
+                    Config.savePrefs(c);
+                }
+                setState(c, op, RuntimeState.STOPPED, "stopped", "已停止，端口 5901 已释放且无残留进程");
                 emit(c, op, "runtime", "✓ 桌面已停止");
                 return new RuntimeResult(true, RuntimeResult.STOPPED,
                         RuntimeState.STOPPED, "stopped", "已停止", op.sid, elapsed(t0));
             }
-            setState(c, op, RuntimeState.FAILED, "stop", "端口 5901 仍被占用");
-            emit(c, op, "runtime", "✗ 桌面已收进程，但端口 5901 仍被占用");
-            return new RuntimeResult(false, RuntimeResult.STOPPED,
-                    RuntimeState.FAILED, "stop", "端口 5901 仍被占用", op.sid, elapsed(t0));
+            return stopFailure(c, op, t0, cmdOk, probe, flavorBefore,
+                    "端口 5901 或桌面/proot 进程仍有残留");
         } catch (Exception e) {
             String m = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
-            setState(c, op, RuntimeState.FAILED, "stop", m);
-            return RuntimeResult.fail(RuntimeResult.EXCEPTION, "stop", m, op.sid, elapsed(t0));
+            return stopFailure(c, op, t0, false, probe, flavorBefore,
+                    "停止过程异常：" + m + "（" + e.getClass().getSimpleName() + "）");
         }
     }
 
+    /** 1.35.0（RT-002）：停止失败或状态无法确认 —— ERROR + 保留 runningFlavor + 落诊断 */
+    private RuntimeResult stopFailure(Context c, Op op, long t0, boolean cmdOk,
+                                      StopProbe probe, String flavorBefore, String reason) {
+        String detail = probe == null ? "probe=unavailable" : probe.toText();
+        String msg = reason + "（" + detail + "）";
+        setState(c, op, RuntimeState.ERROR, "stop-incomplete", msg);
+        writeStopDiagnostics(c, op, t0, cmdOk, probe, flavorBefore, reason);
+        emit(c, op, "runtime", "✗ " + reason + "（诊断已保存至 stop-diagnostics.txt）");
+        return new RuntimeResult(false, RuntimeResult.STOP_FAILED, RuntimeState.ERROR,
+                "stop", msg, op.sid, elapsed(t0));
+    }
+
+    /**
+     * 1.35.0（RT-002）：异常恢复 —— 先重新检查实际进程状态并彻底清理所有会话，
+     * 确认干净后才按当前配置重新启动；清理不干净则停在 ERROR，绝不盲目 launch。
+     */
     private RuntimeResult recoverInternal(Context c, Op op) {
+        long t0 = System.currentTimeMillis();
         setState(c, op, RuntimeState.RECOVERING, "recover", "异常恢复：" + stateMessage);
         RuntimeLog.write(c, op.sid, "runtime", "recover from state=" + state + " msg=" + stateMessage);
-        return startInternal(c, op, true);
+        StopProbe before = BACKEND.probeStopState(c, true);
+        log(c, op, "recover pre-probe " + before.toText());
+        String flavorBefore = Config.runningFlavor();
+        for (int round = 1; round <= 3; round++) {
+            if (isCancelled(op)) {
+                return cancelledResult(c, op, t0);
+            }
+            BACKEND.stopProcesses(c, true);
+            BACKEND.killOrphans(c);
+            BACKEND.killStaleDesktopSessions(c);
+            BACKEND.waitPort(false, 2, null, op.cancelled);
+            if (isCancelled(op)) {
+                return cancelledResult(c, op, t0);
+            }
+            StopProbe p = BACKEND.probeStopState(c, true);
+            log(c, op, "recover cleanup round#" + round + " " + p.toText());
+            if (p.clean()) {
+                BACKEND.clearLocks(c);
+                if (isCurrent(op)) {
+                    Config.setRunningFlavor("");
+                    Config.savePrefs(c);
+                }
+                return startInternal(c, op, true);
+            }
+            if (round == 3) {
+                return stopFailure(c, op, t0, false, p, flavorBefore,
+                        "恢复前清理失败，无法确认运行环境");
+            }
+        }
+        return stopFailure(c, op, t0, false, before, flavorBefore, "恢复前检查失败");
     }
 
     // ---------------------------------------------------------------- 内部：状态 / 日志 / 辅助
@@ -622,8 +768,26 @@ public final class RuntimeManager {
     private RuntimeResult cancelledResult(Context c, Op op, long t0) {
         RuntimeLog.write(c, op.sid, "runtime",
                 op.kind + " cancelled (superseded by op#" + GEN.get() + ") after " + elapsed(t0) + "ms");
-        return new RuntimeResult(false, RuntimeResult.CANCELLED, RuntimeState.STOPPED, "cancelled",
+        return new RuntimeResult(false, RuntimeResult.CANCELLED, state, "cancelled",
                 "已被新的操作取代", op.sid, elapsed(t0));
+    }
+
+    /** 1.35.0（RT-002）：停止失败/残留诊断落盘，保留现场供用户与日志中心排查 */
+    private static void writeStopDiagnostics(Context c, Op op, long t0, boolean cmdOk,
+                                             StopProbe probe, String flavorBefore, String reason) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("time=").append(new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(new Date()))
+                .append(" session=").append(op.sid)
+                .append(" op#").append(op.id).append(" (").append(op.kind).append(")\n");
+        sb.append("result=ERROR reason=").append(reason).append('\n');
+        sb.append("cmdOk=").append(cmdOk)
+                .append(" runningFlavor=").append(flavorBefore.isEmpty() ? "-" : flavorBefore)
+                .append(" elapsedMs=").append(elapsed(t0)).append('\n');
+        sb.append(probe == null ? "probe=unavailable\n" : "probe=" + probe.toText() + '\n');
+        sb.append("hint=残留进程会与新桌面争用 :1 / 5901，请点「清理并恢复」或在终端检查进程。\n");
+        String text = sb.toString();
+        RuntimeLog.writeReport(c, "stop-diagnostics.txt", text);
+        RuntimeLog.write(c, op.sid, "stop-diag", text.replace('\n', ' ').trim());
     }
 
     /** 1.35.0（RT-001）：只有最新操作能写全局状态；旧操作只记日志 */

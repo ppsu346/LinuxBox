@@ -48,8 +48,17 @@ public interface RuntimeBackend {
      * 收掉桌面相关进程。
      *
      * @param allSessions true = 连同三套系统的全部 proot 会话一起收掉（切换系统 / 安装前）
+     * @return 停止命令是否成功执行完毕（false = 超时或执行异常）；注意命令成功不等于进程已清零，
+     *         调用方必须再用 {@link #probeStopState(Context, boolean)} 复检实际状态
      */
-    void stopProcesses(Context c, boolean allSessions);
+    boolean stopProcesses(Context c, boolean allSessions);
+
+    /**
+     * 1.35.0（RT-002）：重新检查实际进程与端口状态，作为「能否置 STOPPED」的唯一依据。
+     *
+     * @param allSessions 与 stopProcesses 同义；true 时同时统计所有 proot 会话
+     */
+    StopProbe probeStopState(Context c, boolean allSessions);
 
     /** 清理旧会话遗留的桌面组件（不动 X / VNC） */
     void killOrphans(Context c);

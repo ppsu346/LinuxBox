@@ -311,10 +311,16 @@ public class MainActivity extends Activity implements Installer.Callback {
                         public void onResult(int which) {
                             Config.setFlavorId(f.id);
                             Config.savePrefs(MainActivity.this);
-                            killDesktopProcesses();
-                            enteredDesktop = false;
-                            toast("已切换到 " + f.name);
-                            showHome();
+                            // 1.35.0（RT-002）：只有确认停干净后才提示「已切换」，
+                            // 停止失败由 afterStopListener 弹恢复框，不显示假成功
+                            killDesktopProcesses(new Runnable() {
+                                @Override
+                                public void run() {
+                                    enteredDesktop = false;
+                                    showHome();
+                                    toast("已切换到 " + f.name);
+                                }
+                            });
                         }
                     });
             return;
@@ -915,16 +921,71 @@ public class MainActivity extends Activity implements Installer.Callback {
 
     private void killDesktopProcesses(final Runnable after) {
         final Context app = getApplicationContext();
-        RuntimeManager.get(app).stopAll(app, afterStopListener(after));
+        RuntimeManager.get(app).stopAll(app, afterStopListener(
+                new WeakReference<MainActivity>(this), after));
     }
 
-    /** 1.35.0（RT-001）：静态工厂，监听器只拿 after，不捕获 Activity */
-    private static RuntimeListener afterStopListener(final Runnable after) {
+    /** 1.35.0（RT-001 / RT-002）：静态工厂，不捕获 Activity；停止失败时不执行后续动作 */
+    private static RuntimeListener afterStopListener(final WeakReference<MainActivity> self,
+                                                     final Runnable after) {
         return new RuntimeListener() {
             @Override
             public void onFinished(RuntimeResult r) {
+                MainActivity a = self.get();
+                if (a == null || RuntimeResult.CANCELLED.equals(r.code)) {
+                    return;
+                }
+                if (!r.ok) {
+                    a.onStopFailed(r);
+                    return;
+                }
                 if (after != null) {
                     after.run();
+                }
+            }
+        };
+    }
+
+    /** 1.35.0（RT-002）：停止失败（ERROR）不按「已停止」继续切换 / 安装，提供恢复入口 */
+    private void onStopFailed(final RuntimeResult r) {
+        busy = false;
+        showHome();
+        final WeakReference<MainActivity> self = new WeakReference<MainActivity>(this);
+        LbDialog.confirm(this, accent(), "停止未完成",
+                "桌面或 proot 进程仍有残留，状态已标记为「状态异常」，不能按已停止继续。\n"
+                        + r.message + "\n\n"
+                        + "诊断已保存到 stop-diagnostics.txt。点「清理并恢复」将强制清理残留，"
+                        + "再按当前系统重新进入桌面。",
+                "清理并恢复", new LbDialog.Result() {
+                    @Override
+                    public void onResult(int which) {
+                        MainActivity a = self.get();
+                        if (a == null) {
+                            return;
+                        }
+                        Context app = a.getApplicationContext();
+                        RuntimeManager.get(app).recover(app,
+                                RuntimeConfig.forScreen(a, 175), recoverListener(self));
+                    }
+                });
+    }
+
+    /** 1.35.0（RT-002）：异常恢复结果（主线程，弱引用持有界面） */
+    private static RuntimeListener recoverListener(final WeakReference<MainActivity> self) {
+        return new RuntimeListener() {
+            @Override
+            public void onFinished(RuntimeResult r) {
+                MainActivity a = self.get();
+                if (a == null || RuntimeResult.CANCELLED.equals(r.code)) {
+                    return;
+                }
+                if (r.ok) {
+                    a.enteredDesktop = true;
+                    a.showHome();
+                    a.startActivity(new Intent(a, DesktopActivity.class));
+                } else {
+                    LbDialog.info(a, a.accent(), "恢复未完成",
+                            r.message + "\n\n诊断信息已保存到 files/linux/logs/stop-diagnostics.txt");
                 }
             }
         };
@@ -1315,10 +1376,14 @@ public class MainActivity extends Activity implements Installer.Callback {
                             if (Config.installed(MainActivity.this, ub)) {
                                 Config.setFlavorId(ub.id);
                                 Config.savePrefs(MainActivity.this);
-                                killDesktopProcesses();
-                                enteredDesktop = false;
-                                toast("已切到 Ubuntu：再点「Blender 3D 建模」就能装");
-                                showHome();
+                                killDesktopProcesses(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        enteredDesktop = false;
+                                        showHome();
+                                        toast("已切到 Ubuntu：再点「Blender 3D 建模」就能装");
+                                    }
+                                });
                             } else {
                                 confirmInstall(ub);
                             }

@@ -9,10 +9,16 @@ import com.linuxbox.app.runtime.RuntimeConfig;
 import com.linuxbox.app.runtime.RuntimeListener;
 import com.linuxbox.app.runtime.RuntimeLog;
 
+import java.io.BufferedReader;
 import java.io.File;
+import java.io.InputStreamReader;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Pattern;
 
 /**
  * 1.34.0（RT-002~006）：Proot 后端 —— 把 1.33.7 散在 MainActivity / DesktopActivity /
@@ -25,6 +31,14 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *   - 进程清理：pkill -x 精确名 + ps 列表按 PID kill -9（避开 system/bin 自身）
  */
 public final class ProotBackend implements RuntimeBackend {
+
+    /** 与 stopProcesses 的 pkill 名单保持一致，用于停止后复检活进程 */
+    private static final Set<String> DESKTOP_NAMES = new HashSet<String>(Arrays.asList(
+            "Xtigervnc", "Xvnc", "vncserver", "xfdesktop", "xfce4-session",
+            "xfsettingsd", "xfwm4", "xfce4-panel", "xterm", "xcompmgr"));
+    /** 命令行特征：桌面 Python 组件 / 桌面 proot 会话 / VNC 包装 */
+    private static final Pattern DESKTOP_ARGS = Pattern.compile(
+            "menubar[.]py|dock[.]py|linuxbox-clipd[.]py|audiod[.]py|start-desktop[.]sh|vncserver");
 
     @Override
     public String id() {
@@ -128,7 +142,7 @@ public final class ProotBackend implements RuntimeBackend {
     }
 
     @Override
-    public void stopProcesses(Context c, boolean allSessions) {
+    public boolean stopProcesses(Context c, boolean allSessions) {
         // 1.16.0 / 1.15.1 的老实现保持不变（pkill 精确名 + ps 列表按 PID 杀，不做 /proc 读取）
         String cmd = "PATH=/system/bin:/system/xbin; export PATH; "
                 + "for n in Xtigervnc Xvnc vncserver xfdesktop xfce4-session "
@@ -145,12 +159,65 @@ public final class ProotBackend implements RuntimeBackend {
                     + "  | grep -v 'system/bin' | while read pid args; do kill -9 \"$pid\" 2>/dev/null; done; "
                     + "done; echo ALL_KILLED";
         }
-        runShell(cmd, 8);
+        return runShell(c, cmd, 8);
+    }
+
+    @Override
+    public StopProbe probeStopState(Context c, boolean allSessions) {
+        String ps = readPsWithPid(c);
+        boolean psOk = ps.length() > 0;
+        boolean port = portOpen();
+        int desktop = 0;
+        int proot = 0;
+        StringBuilder details = new StringBuilder();
+        if (psOk) {
+            for (String ln : ps.split("\n")) {
+                String t = ln.trim();
+                // 跳过表头、僵尸行（"[name]"）与本次 probe 自身命令
+                if (t.isEmpty() || t.startsWith("NAME") || t.startsWith("[")
+                        || t.contains("ps -A -o PID,NAME,ARGS")) {
+                    continue;
+                }
+                int sp = t.indexOf(' ');
+                if (sp < 0) {
+                    continue;
+                }
+                String pid = t.substring(0, sp);
+                String rest = t.substring(sp + 1).trim();
+                int sp2 = rest.indexOf(' ');
+                String name = sp2 < 0 ? rest : rest.substring(0, sp2);
+                String args = sp2 < 0 ? "" : rest.substring(sp2 + 1).trim();
+                boolean isDesktop = DESKTOP_NAMES.contains(name) || DESKTOP_ARGS.matcher(args).find();
+                boolean isProot = "proot".equals(name);
+                if (!isDesktop && !(allSessions && isProot)) {
+                    continue;
+                }
+                if (isDesktop) {
+                    desktop++;
+                }
+                if (allSessions && isProot) {
+                    proot++;
+                }
+                if (details.length() > 0) {
+                    details.append('\n');
+                }
+                String one = (pid + " " + name + " " + args).trim();
+                if (one.length() > 140) {
+                    one = one.substring(0, 140);
+                }
+                details.append(one);
+                if (details.length() > 1800) {
+                    break;
+                }
+            }
+        }
+        return new StopProbe(psOk, port, desktop, allSessions ? proot : -1, allSessions,
+                details.toString());
     }
 
     @Override
     public void killOrphans(Context c) {
-        runShell("PATH=/system/bin:/system/xbin; export PATH; "
+        runShell(c, "PATH=/system/bin:/system/xbin; export PATH; "
                 + "for n in xfdesktop xfwm4 xcompmgr xfce4-panel xfsettingsd; do "
                 + "  pkill -9 -x \"$n\" 2>/dev/null; done; echo OK", 4);
     }
@@ -164,7 +231,7 @@ public final class ProotBackend implements RuntimeBackend {
                 + "| grep -E 'start-desktop[.]sh' "
                 + "| grep -v 'system/bin' "
                 + "| while read pid args; do kill -9 \"$pid\" 2>/dev/null; done; echo STALE_DONE";
-        runShell(cmd, 6);
+        runShell(c, cmd, 6);
         RuntimeLog.write(c, null, "proot", "stale desktop sessions cleanup requested");
     }
 
@@ -198,13 +265,47 @@ public final class ProotBackend implements RuntimeBackend {
         return f.exists() && f.delete();
     }
 
-    private static void runShell(String cmd, int waitSeconds) {
+    /** 执行清理命令，并如实返回命令是否跑完（1.35.0 / RT-002：失败必须留诊断） */
+    private static boolean runShell(Context c, String cmd, int waitSeconds) {
         try {
             Process p = Runtime.getRuntime().exec(new String[]{"/system/bin/sh", "-c", cmd});
             if (!p.waitFor(waitSeconds, java.util.concurrent.TimeUnit.SECONDS)) {
                 p.destroyForcibly();
+                RuntimeLog.write(c, null, "stop-diag", "cleanup shell timed out after " + waitSeconds + "s");
+                return false;
             }
-        } catch (Exception ignored) {
+            int code = p.exitValue();
+            if (code != 0) {
+                RuntimeLog.write(c, null, "stop-diag", "cleanup shell exit=" + code);
+            }
+            return code == 0;
+        } catch (Exception e) {
+            RuntimeLog.write(c, null, "stop-diag", "cleanup shell exception: " + e.getMessage());
+            return false;
+        }
+    }
+
+    /** 读取带 PID 的活进程列表；失败返回空串（由 StopProbe.psOk 体现"无法确认"） */
+    private static String readPsWithPid(Context c) {
+        try {
+            Process p = Runtime.getRuntime().exec(new String[]{"/system/bin/sh", "-c",
+                    "PATH=/system/bin:/system/xbin; export PATH; ps -A -o PID,NAME,ARGS 2>/dev/null"});
+            StringBuilder sb = new StringBuilder();
+            BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream(), "UTF-8"));
+            String line;
+            while ((line = br.readLine()) != null) {
+                sb.append(line).append('\n');
+            }
+            br.close();
+            if (!p.waitFor(5, java.util.concurrent.TimeUnit.SECONDS)) {
+                p.destroyForcibly();
+                RuntimeLog.write(c, null, "stop-diag", "ps probe timed out");
+                return "";
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            RuntimeLog.write(c, null, "stop-diag", "ps probe exception: " + e.getMessage());
+            return "";
         }
     }
 

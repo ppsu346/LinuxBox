@@ -12,10 +12,15 @@ package com.linuxbox.app.runtime;
  *                                  ├→ DEGRADED
  *                                  ↓
  *                                STOPPING → STOPPED
+ *                                         └→ ERROR（停止命令失败 / 进程或端口仍有残留）
  * 任意阶段失败 → FAILED → RECOVERING → STARTING
+ * ERROR → RECOVERING → STOPPED / STARTING
  * </pre>
  *
  * RUNNING 代表「端口可连 + 进程与健康检查通过」，不等于启动脚本返回。
+ * 1.35.0（RT-002）：STOPPED 只能由「停止命令成功 + 端口关闭 + 实际进程复检干净」得出；
+ * 停止失败或进程状态无法确认时进入 ERROR，保留 runningFlavor 与诊断信息，
+ * 经 RECOVERING 彻底清理后才能再次进入 STOPPED / STARTING。
  */
 public enum RuntimeState {
     STOPPED,
@@ -25,7 +30,8 @@ public enum RuntimeState {
     DEGRADED,
     STOPPING,
     FAILED,
-    RECOVERING;
+    RECOVERING,
+    ERROR;
 
     /** 是否有会话在进行 / 已就绪（含降级） */
     public boolean isActive() {
@@ -35,6 +41,11 @@ public enum RuntimeState {
 
     public boolean isBusy() {
         return this == PREPARING || this == STARTING || this == STOPPING || this == RECOVERING;
+    }
+
+    /** 1.35.0（RT-002）：停止失败或状态无法确认，需要恢复 */
+    public boolean isError() {
+        return this == ERROR;
     }
 
     public String label() {
@@ -47,6 +58,7 @@ public enum RuntimeState {
             case STOPPING: return "停止中";
             case FAILED: return "启动失败";
             case RECOVERING: return "恢复中";
+            case ERROR: return "状态异常";
             default: return name();
         }
     }
