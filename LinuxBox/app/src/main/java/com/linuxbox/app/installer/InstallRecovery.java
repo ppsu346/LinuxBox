@@ -65,12 +65,14 @@ public final class InstallRecovery {
         if (s.stage == InstallStage.FAILED) {
             p.state = State.FAILED;
             p.summary = "上次安装（" + s.flavorId + "）失败于 " + fmt(s.updatedAt)
+                    + (s.tx.isEmpty() ? "" : "，事务=" + s.tx)
                     + (s.note.isEmpty() ? "" : "：" + s.note);
             p.plan = planFor(c, s, target);
             return p;
         }
         p.state = State.INTERRUPTED;
         p.summary = "上次安装（" + s.flavorId + "）在「" + s.stage.label + "」阶段中断于 " + fmt(s.updatedAt)
+                + (s.tx.isEmpty() ? "" : "，事务=" + s.tx)
                 + (s.note.isEmpty() ? "" : "（" + s.note + "）");
         p.plan = planFor(c, s, target);
         return p;
@@ -78,6 +80,15 @@ public final class InstallRecovery {
 
     /** 根据中断阶段给出恢复策略（纯文本，写日志用） */
     private static String planFor(Context c, InstallJournal.Snapshot s, OsFlavor target) {
+        String base = planForStage(c, s, target);
+        if (s.tx.isEmpty()) {
+            return base;
+        }
+        return base + "；先按 Journal 清理未完成事务 " + s.tx
+                + "，并以 Journal 记录的发行版（" + s.flavorId + "）为准恢复";
+    }
+
+    private static String planForStage(Context c, InstallJournal.Snapshot s, OsFlavor target) {
         if (s.stage == null) {
             return "将重新开始安装";
         }
@@ -113,12 +124,22 @@ public final class InstallRecovery {
     public static void onAppStart(Context c) {
         try {
             Pending p = inspect(c, null);
-            if (p.state != State.INTERRUPTED) {
-                return;
+            if (p.state == State.INTERRUPTED) {
+                RuntimeLog.write(c, p.journal.session, "install", "detected interrupted install: " + p.summary);
+                RuntimeLog.write(c, p.journal.session, "install", "recovery plan: " + p.plan);
             }
-            RuntimeLog.write(c, p.journal.session, "install", "detected interrupted install: " + p.summary);
-            RuntimeLog.write(c, p.journal.session, "install", "recovery plan: " + p.plan);
         } catch (Exception ignored) {
+        }
+        try {
+            android.content.SharedPreferences sp = c.getSharedPreferences("linuxbox", android.content.Context.MODE_PRIVATE);
+            boolean wantSelfTest = sp.getBoolean("debug_ins001_selftest", false);
+            RuntimeLog.write(c, null, "install", "onAppStart selftest=" + wantSelfTest);
+            if (wantSelfTest) {
+                RootfsTransaction.selfTest(c);
+            }
+        } catch (Exception e) {
+            RuntimeLog.write(c, null, "install", "onAppStart selftest exception: "
+                    + (e.getMessage() == null ? e.toString() : e.getMessage()));
         }
     }
 

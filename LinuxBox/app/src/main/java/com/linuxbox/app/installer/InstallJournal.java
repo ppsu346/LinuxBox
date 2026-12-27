@@ -23,6 +23,7 @@ import java.io.BufferedReader;
  *   startedAt   安装开始时间（epoch ms）
  *   updatedAt   最近一次更新时间
  *   archiveBytes / archiveExpect  镜像包当前大小 / 期望大小
+ *   tx          未收尾的安装事务目录名（1.35.0 / INS-001，空表示无事务）
  *   note        最近一次阶段说明（不含换行）
  *
  * 约束：只在 App 侧读写，不依赖 proot；任何异常都吞掉，不能因为写状态失败影响安装主流程。
@@ -38,6 +39,7 @@ public final class InstallJournal {
         public long updatedAt;
         public long archiveBytes;
         public long archiveExpect;
+        public String tx = "";
         public String note = "";
 
         /** 是否是「未收尾」的安装（被打断、或崩溃前没来得及写 DONE/FAILED） */
@@ -62,7 +64,19 @@ public final class InstallJournal {
         s.session = RuntimeLog.newSessionId();
         s.startedAt = System.currentTimeMillis();
         s.updatedAt = s.startedAt;
+        s.tx = "";
         s.note = "开始安装 " + flavor.title();
+        write(c, s);
+    }
+
+    /** 1.35.0（INS-001）：记录 / 清除当前安装事务目录名，便于失败后按 Journal 恢复 */
+    public static synchronized void tx(Context c, String txName) {
+        Snapshot s = read(c);
+        if (s == null) {
+            return;
+        }
+        s.tx = txName == null ? "" : clean(txName);
+        s.updatedAt = System.currentTimeMillis();
         write(c, s);
     }
 
@@ -100,6 +114,9 @@ public final class InstallJournal {
             s.startedAt = System.currentTimeMillis();
         }
         s.stage = ok ? InstallStage.DONE : InstallStage.FAILED;
+        if (ok) {
+            s.tx = "";
+        }
         s.updatedAt = System.currentTimeMillis();
         s.note = clean(note);
         write(c, s);
@@ -149,6 +166,8 @@ public final class InstallJournal {
                     s.archiveBytes = parseLong(v);
                 } else if ("archiveExpect".equals(k)) {
                     s.archiveExpect = parseLong(v);
+                } else if ("tx".equals(k)) {
+                    s.tx = v;
                 } else if ("note".equals(k)) {
                     s.note = v;
                 }
@@ -179,6 +198,7 @@ public final class InstallJournal {
             sb.append("updatedAt=").append(s.updatedAt).append('\n');
             sb.append("archiveBytes=").append(s.archiveBytes).append('\n');
             sb.append("archiveExpect=").append(s.archiveExpect).append('\n');
+            sb.append("tx=").append(clean(s.tx)).append('\n');
             sb.append("note=").append(clean(s.note)).append('\n');
             FileOutputStream os = new FileOutputStream(tmp, false);
             os.write(sb.toString().getBytes("UTF-8"));

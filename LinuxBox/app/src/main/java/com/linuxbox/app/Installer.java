@@ -10,6 +10,7 @@ import com.linuxbox.app.distro.DistroAdapters;
 import com.linuxbox.app.installer.InstallJournal;
 import com.linuxbox.app.installer.InstallRecovery;
 import com.linuxbox.app.installer.InstallStage;
+import com.linuxbox.app.installer.RootfsTransaction;
 import com.linuxbox.app.installer.SystemIntegrity;
 import com.linuxbox.app.runtime.RuntimeLog;
 
@@ -98,6 +99,14 @@ public class Installer {
         log(" 掌上Linux · 安装 " + flavor.title() + "（" + flavor.desktop + "）");
         log(" 架构：" + Build.SUPPORTED_ABIS[0] + "   Android " + Build.VERSION.RELEASE);
         log("======================================");
+
+        // 1.35.0（INS-001）：按 Journal 先清理上次失败/中断留下的同系统事务，再登记本次
+        InstallJournal.Snapshot prev = InstallJournal.read(app);
+        if (prev != null && !prev.tx.isEmpty()) {
+            log("! 按 Journal 检测到未完成的安装事务：" + prev.tx + "（" + prev.flavorId + " / " + prev.stage + "）");
+        }
+        RootfsTransaction.recoverLeftovers(app, flavor,
+                prev == null ? "无 Journal" : prev.stage + "/" + prev.tx);
 
         // 1.34.0（IN-001 / IN-003）：先读上一次的安装状态，再登记本次
         InstallRecovery.Pending pending = InstallRecovery.inspect(app, flavor);
@@ -204,78 +213,10 @@ public class Installer {
         }
         cb.progress(60, "解压系统镜像");
         log("");
-        log("[3/5] 解压系统镜像到私有目录");
+        log("[3/5] 解压系统镜像到私有目录（安装事务）");
         InstallJournal.stage(app, InstallStage.EXTRACT, "解压 " + archive.getName() + "（" + human(got) + "）");
-        File rootfs = Config.rootfsDir(app);
-        prepareRootfsDir(rootfs);
-        final int[] lastPct = {60};
-        TarGzExtractor.Result r = TarGzExtractor.extract(archive, rootfs, new TarGzExtractor.Listener() {
-            @Override
-            public void onLog(String line) {
-                log(line);
-            }
-
-            @Override
-            public void onProgress(int count, String current) {
-                int pct = 60 + Math.min(30, count / 120);
-                if (pct != lastPct[0]) {
-                    lastPct[0] = pct;
-                    cb.progress(pct, "解压中 " + count + " 个条目");
-                }
-            }
-        });
-        log("✓ 解压完成：文件 " + r.files + "，目录 " + r.dirs + "，链接 " + r.links
-                + (r.skipped > 0 ? "，跳过 " + r.skipped : "")
-                + (r.failedLinks > 0 ? "，链接失败 " + r.failedLinks : ""));
-        if (!new File(rootfs, "usr/bin/bash").exists() && !new File(rootfs, "bin/bash").exists()) {
-            throw new IOException("解压后未找到 bash，镜像可能损坏");
-        }
-
-        // 3.5 发行版差异：Ubuntu 26.04 需要把 glycin 图像栈换回经典 gdk-pixbuf
-        if ("ubuntu".equals(flavor.id)) {
-            log("");
-            log("[3.5/5] 替换图像解码栈：glycin → 经典 gdk-pixbuf 2.42");
-            applyClassicPixbuf(rootfs);
-        }
-        applyWallpaper(rootfs, flavor);
-
-        // 4. 配置
-        cb.progress(92, "配置系统");
-        log("");
-        log("[4/5] 写入国内软件源、DNS 与常用配置（" + flavor.pkg + "）");
-        InstallJournal.stage(app, InstallStage.CONFIGURE, "写入软件源、DNS 与常用配置");
-        configure(rootfs, flavor);
-
-        // 5. 自检
-        cb.progress(97, "自检");
-        log("");
-        log("[5/5] 启动自检（自动匹配本机 proot 支持的启动选项）");
-        InstallJournal.stage(app, InstallStage.VERIFY, "容器自检");
-        boolean[][] combos = {{true, true}, {true, false}, {false, false}};
-        boolean pass = false;
-        for (boolean[] combo : combos) {
-            Config.optKillOnExit = combo[0];
-            Config.optLink2Symlink = combo[1];
-            String tag = "kill-on-exit=" + combo[0] + ", link2symlink=" + combo[1];
-            log("  尝试 " + tag);
-            try {
-                String out = ProotShell.runForOutputLogged(app, logSession, "installer",
-                        "echo LINUXBOX_OK; uname -m; cat /etc/os-release | head -2", 120000);
-                if (out.contains("LINUXBOX_OK")) {
-                    log(out.trim());
-                    log("✓ 自检通过：" + tag);
-                    pass = true;
-                    break;
-                }
-                log("  未通过：" + out.trim().replace("\n", " | "));
-            } catch (Exception e) {
-                log("  异常：" + (e.getMessage() == null ? e.toString() : e.getMessage()));
-            }
-        }
-        if (!pass) {
-            throw new IOException("容器自检未通过（proot 无法启动），请把日志反馈给开发者");
-        }
-        Config.savePrefs(app);
+        extractConfigureAndVerify(flavor, archive, got,
+                js != null && js.session != null ? js.session : "");
 
         // 5.5 系统完整性检查（1.34.0 / IN-007）：把 dpkg / pacman 状态写成报告，不阻塞安装
         try {
@@ -301,6 +242,165 @@ public class Installer {
         log("✓ 全部完成，用时 " + ((System.currentTimeMillis() - t0) / 1000) + " 秒");
         log("  点击「打开终端」即可进入 " + flavor.name + " 命令行。");
         log("  提示：若安装大软件包时中断，可在平板开发者选项关闭后台进程限制。");
+    }
+
+    /**
+     * 1.35.0（INS-001）：带清理守卫的安装事务。
+     * 清理失败绝不覆盖解压；解压与配置先落临时 stage，旧 rootfs 移入 backup，
+     * 仅当 backup 严格清空且 stage 提交成功后才进入自检；任一步失败按 Journal 回滚。
+     */
+    private void extractConfigureAndVerify(OsFlavor flavor, File archive, long got, String session) throws Exception {
+        File rootfs = Config.rootfsDir(app, flavor);
+        // 删除前检查目标路径：越界 / 符号链接 / 同名文件立即中止
+        RootfsTransaction.assertSafeRootfs(app, flavor, rootfs);
+        File base = Config.baseDir(app);
+        long free = freeBytes(base);
+        if (free >= 0 && free < 200L * 1024 * 1024) {
+            throw new IOException("存储空间不足：当前可用 " + human(free)
+                    + "，解压系统需要约 150MB，请清理后重试");
+        }
+        log("  目标目录：" + rootfs.getAbsolutePath());
+        log("  可用空间：" + human(free));
+
+        RootfsTransaction.Tx tx = RootfsTransaction.begin(app, flavor, session);
+        InstallJournal.tx(app, tx.name);
+        boolean hadOld = false;
+        boolean committed = false;
+        try {
+            // 旧 rootfs 整体 rename 到备份，保证失败可回滚，绝不边删边覆盖
+            if (rootfs.exists()) {
+                log("  旧系统目录先移入事务备份：" + tx.backup.getName());
+                if (!rootfs.renameTo(tx.backup)) {
+                    throw new IOException("旧系统目录无法移入事务备份，已中止安装（防新旧文件混合）：\n  "
+                            + rootfs.getAbsolutePath() + "\n  请停止 Linux 会话或重启平板后重试");
+                }
+                hadOld = true;
+            }
+
+            // 解压到临时目录
+            final int[] lastPct = {60};
+            TarGzExtractor.Result r = TarGzExtractor.extract(archive, tx.stage, new TarGzExtractor.Listener() {
+                @Override
+                public void onLog(String line) {
+                    log(line);
+                }
+
+                @Override
+                public void onProgress(int count, String current) {
+                    int pct = 60 + Math.min(30, count / 120);
+                    if (pct != lastPct[0]) {
+                        lastPct[0] = pct;
+                        cb.progress(pct, "解压中 " + count + " 个条目");
+                    }
+                }
+            });
+            log("✓ 解压完成：文件 " + r.files + "，目录 " + r.dirs + "，链接 " + r.links
+                    + (r.skipped > 0 ? "，跳过 " + r.skipped : "")
+                    + (r.failedLinks > 0 ? "，链接失败 " + r.failedLinks : ""));
+            if (!new File(tx.stage, "usr/bin/bash").exists() && !new File(tx.stage, "bin/bash").exists()) {
+                throw new IOException("解压后未找到 bash，镜像可能损坏");
+            }
+
+            // 3.5 发行版差异：Ubuntu 26.04 需要把 glycin 图像栈换回经典 gdk-pixbuf
+            if ("ubuntu".equals(flavor.id)) {
+                log("");
+                log("[3.5/5] 替换图像解码栈：glycin → 经典 gdk-pixbuf 2.42");
+                applyClassicPixbuf(tx.stage);
+            }
+            applyWallpaper(tx.stage, flavor);
+
+            // 配置（仍在临时目录）
+            cb.progress(92, "配置系统");
+            log("");
+            log("[4/5] 写入国内软件源、DNS 与常用配置（" + flavor.pkg + "）");
+            InstallJournal.stage(app, InstallStage.CONFIGURE, "写入软件源、DNS 与常用配置");
+            configure(tx.stage, flavor);
+
+            // 新系统已就绪，才真正清理旧 rootfs，并复检目录确实清空
+            if (hadOld) {
+                InstallJournal.stage(app, InstallStage.EXTRACT, "清理旧 rootfs 并复检为空");
+                log("  新系统已在临时目录就绪，开始清理旧 rootfs…");
+                RootfsTransaction.cleanOrThrow(app, flavor, tx.backup, "旧 rootfs 清理失败");
+            }
+
+            // 原子提交
+            if (!tx.stage.renameTo(rootfs)) {
+                throw new IOException("安装事务提交失败：无法将临时目录改名为 " + rootfs.getAbsolutePath());
+            }
+            committed = true;
+            InstallJournal.tx(app, "");
+            log("  ✓ 安装事务已提交：" + tx.name);
+
+            // 自检（ProotShell 使用 Config.rootfsDir，此时指向正式 rootfs）
+            cb.progress(97, "自检");
+            log("");
+            log("[5/5] 启动自检（自动匹配本机 proot 支持的启动选项）");
+            InstallJournal.stage(app, InstallStage.VERIFY, "容器自检");
+            boolean[][] combos = {{true, true}, {true, false}, {false, false}};
+            boolean pass = false;
+            for (boolean[] combo : combos) {
+                Config.optKillOnExit = combo[0];
+                Config.optLink2Symlink = combo[1];
+                String tag = "kill-on-exit=" + combo[0] + ", link2symlink=" + combo[1];
+                log("  尝试 " + tag);
+                try {
+                    String out = ProotShell.runForOutputLogged(app, logSession, "installer",
+                            "echo LINUXBOX_OK; uname -m; cat /etc/os-release | head -2", 120000);
+                    if (out.contains("LINUXBOX_OK")) {
+                        log(out.trim());
+                        log("✓ 自检通过：" + tag);
+                        pass = true;
+                        break;
+                    }
+                    log("  未通过：" + out.trim().replace("\n", " | "));
+                } catch (Exception e) {
+                    log("  异常：" + (e.getMessage() == null ? e.toString() : e.getMessage()));
+                }
+            }
+            if (!pass) {
+                throw new IOException("容器自检未通过（proot 无法启动），请把日志反馈给开发者");
+            }
+            Config.savePrefs(app);
+        } catch (Exception e) {
+            rollbackTx(flavor, tx, committed, hadOld);
+            throw e;
+        } finally {
+            boolean cleaned = RootfsTransaction.finishTx(app, flavor, tx);
+            if (cleaned && !tx.backup.exists() && !tx.stage.exists()) {
+                InstallJournal.tx(app, "");
+            } else {
+                InstallJournal.tx(app, tx.name);
+                log("! 事务目录尚未清理干净，已记入 Journal 供下次恢复：" + tx.name);
+            }
+        }
+    }
+
+    /** 事务失败回滚：优先把旧系统原位恢复，再清理临时解压目录 */
+    private void rollbackTx(OsFlavor flavor, RootfsTransaction.Tx tx, boolean committed, boolean hadOld) {
+        try {
+            File rootfs = Config.rootfsDir(app, flavor);
+            if (committed && rootfs.exists() && tx.backup.exists()) {
+                if (rootfs.renameTo(tx.stage) && tx.backup.renameTo(rootfs)) {
+                    log("  ✓ 事务回滚：已恢复提交前的旧系统");
+                } else {
+                    log("  ! 事务回滚失败：新目录=" + rootfs + "，备份=" + tx.backup);
+                }
+            } else if (!committed && hadOld && !rootfs.exists() && tx.backup.exists()) {
+                if (tx.backup.renameTo(rootfs)) {
+                    log("  ✓ 事务中止：旧系统已原位恢复，未受本次失败影响");
+                } else {
+                    log("  ! 旧系统恢复失败，备份保留在 " + tx.backup);
+                }
+            }
+            if (tx.stage.exists()) {
+                int failed = RootfsTransaction.deleteGuarded(tx.stage, tx.stage);
+                if (failed > 0) {
+                    log("  ! 临时解压目录未清理干净：" + tx.stage + "（残留 " + failed + " 项）");
+                }
+            }
+        } catch (Exception e) {
+            log("  ! 事务回滚异常：" + (e.getMessage() == null ? e.toString() : e.getMessage()));
+        }
     }
 
     /**
@@ -797,54 +897,13 @@ public class Installer {
     }
 
     /**
-     * 准备解压目录：能清理就清理干净；清不干净的残留允许继续覆盖解压；
-     * 真正不行的（被文件占用 / 空间不足）给出可读的具体原因。
+     * 1.35.0（INS-001）：首页「删除并重装」用的受守卫清理。
+     * 校验目标路径、严格复检清空；失败立即抛异常中止，绝不允许继续覆盖解压。
      */
-    private void prepareRootfsDir(File rootfs) throws IOException {
-        File base = Config.baseDir(app);
-        log("  目标目录：" + rootfs.getAbsolutePath());
-        log("  可用空间：" + human(freeBytes(base)));
-
-        if (isSymlink(rootfs)) {
-            log("  目标是符号链接，先删除");
-            //noinspection ResultOfMethodCallIgnored
-            rootfs.delete();
-        } else if (rootfs.exists()) {
-            log("  发现旧的系统目录，先尝试清理…");
-            int failed = deleteRecursiveCount(rootfs);
-            if (failed > 0) {
-                log("  ! 有 " + failed + " 个条目未能删除，将在现有内容上继续覆盖解压");
-            }
-        }
-
-        if (rootfs.exists() && !rootfs.isDirectory()) {
-            //noinspection ResultOfMethodCallIgnored
-            rootfs.delete();
-            if (rootfs.exists()) {
-                throw new IOException("系统目录位置被同名文件占用，无法创建目录：\n  " + rootfs.getAbsolutePath()
-                        + "\n  可写：" + base.canWrite() + "  可用空间：" + human(freeBytes(base)));
-            }
-        }
-
-        if (!rootfs.exists()) {
-            boolean ok = rootfs.mkdirs();
-            if (!ok && !rootfs.isDirectory()) {
-                throw new IOException("无法创建系统目录：\n  路径：" + rootfs.getAbsolutePath()
-                        + "\n  父目录存在：" + base.exists() + "  可写：" + base.canWrite()
-                        + "\n  可用空间：" + human(freeBytes(base)));
-            }
-        }
-
-        long free = freeBytes(base);
-        if (free >= 0 && free < 200L * 1024 * 1024) {
-            throw new IOException("存储空间不足：当前可用 " + human(free) + "，解压系统需要约 150MB，请清理后重试");
-        }
-
-        File[] kids = rootfs.listFiles();
-        if (kids != null && kids.length > 0) {
-            log("  ! 目录非空（" + kids.length + " 项），将在现有内容上覆盖解压");
-        }
-        log("  ✓ 目录就绪");
+    public static void clearRootfsForReinstall(Context c, OsFlavor flavor) throws IOException {
+        File rootfs = Config.rootfsDir(c, flavor);
+        RootfsTransaction.assertSafeRootfs(c, flavor, rootfs);
+        RootfsTransaction.cleanOrThrow(c, flavor, rootfs, "重装前 rootfs 清理");
     }
 
     private static long freeBytes(File path) {
@@ -866,41 +925,12 @@ public class Installer {
         }
     }
 
-    /** 递归删除，遇到符号链接只删链接本身（不跟随），返回未能删除的条目数 */
+    /** 兼容旧调用：受守卫的递归删除（不跟随符号链接、逐层 canonical 校验） */
     public static int deleteRecursiveCount(File f) {
-        if (f == null) {
-            return 0;
-        }
-        if (isSymlink(f)) {
-            return f.delete() ? 0 : 1;
-        }
-        int failed = 0;
-        if (f.isDirectory()) {
-            // Arch rootfs 里有 0555 目录与 0444 文件，不先放开写位连子项都删不掉
-            try {
-                Os.chmod(f.getAbsolutePath(), 0700);
-            } catch (Exception ignored) {
-            }
-            File[] kids = f.listFiles();
-            if (kids != null) {
-                for (File k : kids) {
-                    failed += deleteRecursiveCount(k);
-                }
-            }
-        } else {
-            try {
-                Os.chmod(f.getAbsolutePath(), 0600);
-            } catch (Exception ignored) {
-            }
-        }
-        if (f.exists() || isSymlink(f)) {
-            if (!f.delete()) {
-                failed++;
-            }
-        }
-        return failed;
+        return RootfsTransaction.deleteGuarded(f, f);
     }
 
+    /** 兼容旧调用：受守卫的递归删除；新代码请使用 clearRootfsForReinstall */
     public static void deleteRecursive(File f) {
         deleteRecursiveCount(f);
     }

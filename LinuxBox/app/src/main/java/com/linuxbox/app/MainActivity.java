@@ -1761,20 +1761,36 @@ public class MainActivity extends Activity implements Installer.Callback {
                         new Thread(new Runnable() {
                             @Override
                             public void run() {
-                                Installer.deleteRecursive(Config.rootfsDir(MainActivity.this, f));
-                                File arc = Config.rootfsArchive(MainActivity.this, f);
-                                if (arc != null && arc.exists()) {
-                                    //noinspection ResultOfMethodCallIgnored
-                                    arc.delete();
-                                }
-                                ui.post(new Runnable() {
-                                    @Override
-                                    public void run() {
-                                        busy = false;
-                                        appendLog("清理完成，开始重新安装。");
-                                        startInstall(true, f);
+                                try {
+                                    // 1.35.0（INS-001）：路径守卫 + 清空复检；未清空立即中止
+                                    Installer.clearRootfsForReinstall(MainActivity.this, f);
+                                    File arc = Config.rootfsArchive(MainActivity.this, f);
+                                    if (arc != null && arc.exists()) {
+                                        //noinspection ResultOfMethodCallIgnored
+                                        arc.delete();
                                     }
-                                });
+                                    ui.post(new Runnable() {
+                                        @Override
+                                        public void run() {
+                                            busy = false;
+                                            appendLog("清理完成，开始重新安装。");
+                                            startInstall(true, f);
+                                        }
+                                    });
+                                } catch (final Exception e) {
+                                    final String reason = e.getMessage() == null
+                                            ? e.getClass().getSimpleName() : e.getMessage();
+                                    ui.post(new Runnable() {
+                                        @Override
+                                        public void run() {
+                                            busy = false;
+                                            appendLog("✗ 清理失败，已中止重装：" + reason);
+                                            LbDialog.info(MainActivity.this, Ui.DANGER,
+                                                    "清理失败，已中止安装",
+                                                    "旧系统目录未能清空，为避免新旧文件混合，已停止重装。\n\n" + reason);
+                                        }
+                                    });
+                                }
                             }
                         }).start();
                     }
