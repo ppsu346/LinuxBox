@@ -881,6 +881,8 @@ public class DesktopActivity extends Activity implements VncClient.Listener {
             }
             reconnectNow();
         }
+        // 1.35.0（RT-004）：回到桌面时按三层实测同步运行状态
+        RuntimeManager.get(getApplicationContext()).syncStatusAsync(getApplicationContext());
         bg.removeCallbacks(stallWatch);
         bg.postDelayed(stallWatch, 8000);
         bg.removeCallbacks(geomWatch);

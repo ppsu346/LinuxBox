@@ -118,6 +118,8 @@ public class MainActivity extends Activity implements Installer.Callback {
         if (page == PAGE_HOME && !busy) {
             showHome();
         }
+        // 1.35.0（RT-004）：回到首页时按三层实测同步运行状态
+        RuntimeManager.get(getApplicationContext()).syncStatusAsync(getApplicationContext());
     }
 
     /** 1.15.2：平板转过来就别让首页停在旧方向的信息上，直接按新方向重画 */

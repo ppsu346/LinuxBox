@@ -60,6 +60,14 @@ import java.util.concurrent.atomic.AtomicReference;
  *   - 旧操作（op.id != GEN）绝不写全局状态；新操作到来时旧操作在当前 lb-runtime 线程上先清理完
  *     子进程，才轮到新操作 launch，杜绝「旧任务在新任务之后改状态或误杀新会话」。
  *
+ * 1.35.0 / RT-004（运行状态与实际系统状态同步）：
+ *   - 健康检查产出 Runtime（proot 会话 + Linux 初始化）/ Display（X/VNC + 5901）/
+ *     Desktop（XFCE / Dock / 顶栏）三层实测结论（{@link RuntimeLayers}），写入 health.txt
+ *     与 getStatus()，不再仅凭 VNC 端口开放判定完整桌面正常。
+ *   - 启动/复用完成即按三层结论落 RUNNING 或 DEGRADED；运行期间每 15 秒心跳同步一次
+ *     （Activity onResume 也触发），连续 2 次确认后才切换状态，避免启动收尾/看门狗抖动误判。
+ *   - 会话与显示同时消失 → 同步为 STOPPED；任一组件异常/降级 → DEGRADED；恢复齐全 → RUNNING。
+ *
  * 1.34.0 只有 ProotBackend；VM Backend 后续按设备能力接入。
  */
 public final class RuntimeManager {
@@ -92,6 +100,13 @@ public final class RuntimeManager {
     private static volatile String statePhase = "";
     private static volatile String stateMessage = "";
     private static volatile String sessionId = "";
+    /** 1.35.0（RT-004）：最近一次三层实测快照 */
+    private static volatile RuntimeLayers layers = RuntimeLayers.unknown();
+    /** 心跳同步与防抖（只在 lb-runtime / MAIN 上访问） */
+    private static final AtomicLong SYNC_GEN = new AtomicLong(0L);
+    private static final int SYNC_INTERVAL_MS = 15000;
+    private static final int SYNC_DEBOUNCE = 2;
+    private static int mismatchStreak = 0;
     private static volatile RuntimeManager instance;
 
     private RuntimeManager() {
@@ -118,15 +133,22 @@ public final class RuntimeManager {
         return sessionId;
     }
 
+    /** 1.35.0（RT-004）：最近一次 Runtime / Display / Desktop 三层实测快照 */
+    public RuntimeLayers layers() {
+        return layers;
+    }
+
     public RuntimeStatus getStatus(Context c) {
         return new RuntimeStatus(state, BACKEND.id(), Config.runningFlavor(),
                 Config.runningFlavor().isEmpty() ? "" : Config.lastGeometry(),
-                BACKEND.portOpen(), sessionId, statePhase, stateMessage);
+                BACKEND.portOpen(), sessionId, statePhase, stateMessage, layers);
     }
 
     /** 同步健康检查。可能耗时数秒（起 ps / 读状态文件），只能在后台线程调用；界面请用 checkHealthAsync */
     public HealthReport checkHealth(Context c) {
-        return RuntimeHealthChecker.checkAndLog(c);
+        HealthReport r = RuntimeHealthChecker.checkAndLog(c);
+        layers = r.layers;
+        return r;
     }
 
     /** 1.35.0（RT-001）：健康检查也走运行时后台执行器，结果回调到主线程 */
@@ -136,6 +158,38 @@ public final class RuntimeManager {
             @Override
             public void run() {
                 final HealthReport r = RuntimeHealthChecker.checkAndLog(app);
+                layers = r.layers;
+                if (cb != null) {
+                    MAIN.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            try {
+                                cb.onResult(r);
+                            } catch (Exception ignored) {
+                            }
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    /**
+     * 1.35.0（RT-004）：按实际三层状态同步全局运行状态（不阻塞调用方）。
+     * 供 Activity onResume / 诊断入口主动触发；后台还有 15 秒心跳持续同步。
+     * 有生命周期操作进行中时跳过；连续 2 次实测一致才切换状态，防抖动。
+     */
+    public void syncStatusAsync(Context c) {
+        syncStatusAsync(c, null);
+    }
+
+    /** 同上，额外把三层健康报告回调到主线程 */
+    public void syncStatusAsync(Context c, final HealthCallback cb) {
+        final Context app = c.getApplicationContext();
+        EXEC.execute(new Runnable() {
+            @Override
+            public void run() {
+                final HealthReport r = syncFromActual(app, sessionId);
                 if (cb != null) {
                     MAIN.post(new Runnable() {
                         @Override
@@ -374,28 +428,11 @@ public final class RuntimeManager {
         op.result = r;
         op.done = true;
         CURRENT.compareAndSet(op, null);
-        // 健康快照：只在成功启动（RUNNING）后 25 秒做一次 —— 端口刚通时 start-desktop.sh
-        // 还在收尾（先起 dock 再 pkill/重起 xfwm4、xfdesktop），立刻查会把正常启动误报成失败。
-        // 并且醒来时校验会话没被停止/替换，避免把「停止后紧接着的新启动」写成错误快照。
-        if (r.ok && r.state == RuntimeState.RUNNING) {
-            final Context app = c.getApplicationContext();
-            final String snapSid = op.sid;
-            MAIN.postDelayed(new Runnable() {
-                @Override
-                public void run() {
-                    if (op.id == GEN.get() && state == RuntimeState.RUNNING && snapSid.equals(sessionId)) {
-                        EXEC.execute(new Runnable() {
-                            @Override
-                            public void run() {
-                                try {
-                                    RuntimeHealthChecker.checkAndLog(app);
-                                } catch (Exception ignored) {
-                                }
-                            }
-                        });
-                    }
-                }
-            }, 25000);
+        // 1.35.0（RT-004）：成功启动（RUNNING / DEGRADED）后启动三层状态同步心跳。
+        // 首次仍在 25 秒后进行 —— 端口刚通时 start-desktop.sh 还在收尾
+        // （先起 dock 再 pkill/重起 xfwm4、xfdesktop），立刻查会把正常启动误判成降级。
+        if (r.ok && (r.state == RuntimeState.RUNNING || r.state == RuntimeState.DEGRADED)) {
+            scheduleSyncLoop(c.getApplicationContext(), op.id);
         }
         MAIN.post(new Runnable() {
             @Override
@@ -571,10 +608,17 @@ public final class RuntimeManager {
                 Config.setRunningFlavor(cfg.flavorId);
                 Config.setAppliedGeometry(want);
                 Config.savePrefs(c);
-                setState(c, op, RuntimeState.RUNNING, "ready", "桌面已就绪 " + want);
-                log(c, op, "start ok in " + elapsed(t0) + "ms");
-                return RuntimeResult.ok(RuntimeResult.OK_STARTED,
-                        "ready", "桌面已就绪", op.sid, elapsed(t0));
+                // 1.35.0（RT-004）：启动结果按 Runtime / Display / Desktop 三层实测落状态
+                RuntimeLayers readyLayers = RuntimeHealthChecker.check(c, OsFlavor.byId(cfg.flavorId)).layers;
+                layers = readyLayers;
+                RuntimeState readyState = readyLayers.allOk()
+                        ? RuntimeState.RUNNING : RuntimeState.DEGRADED;
+                setState(c, op, readyState, "ready", readyLayers.allOk()
+                        ? ("桌面已就绪 " + want)
+                        : ("桌面已就绪但状态降级：" + readyLayers.summary()));
+                log(c, op, "start ok in " + elapsed(t0) + "ms layers=" + readyLayers.summary());
+                return new RuntimeResult(true, RuntimeResult.OK_STARTED, readyState, "ready",
+                        readyLayers.allOk() ? "桌面已就绪" : "桌面已就绪（降级）", op.sid, elapsed(t0));
             }
 
             if (staleGeom) {
@@ -590,27 +634,35 @@ public final class RuntimeManager {
                         "stop-old", "旧桌面进程没能退出，分辨率仍是旧的", op.sid, elapsed(t0));
             }
 
-            // 复用已在运行的桌面（同系统、同几何）前，必须复检实际桌面进程：
-            // 不能仅凭 5901 可连就判 RUNNING（RT-002：外部进程占端口 / 桌面进程全挂时不能假复用）
+            // 复用已在运行的桌面（同系统、同几何）前，必须复检实际进程与三层状态：
+            // 不能仅凭 5901 可连就判 RUNNING（RT-002 / RT-004）
             StopProbe reuseProbe = BACKEND.probeStopState(c, false);
-            log(c, op, "reuse pre-probe " + reuseProbe.toText());
-            if (!sameFlavor || reuseProbe.desktopResidual <= 0) {
+            RuntimeLayers reuseLayers = RuntimeHealthChecker.check(c, OsFlavor.byId(cfg.flavorId)).layers;
+            layers = reuseLayers;
+            log(c, op, "reuse pre-probe " + reuseProbe.toText() + " layers=" + reuseLayers.summary());
+            if (!sameFlavor || reuseProbe.desktopResidual <= 0
+                    || reuseLayers.runtime == LayerGrade.FAILED
+                    || reuseLayers.display == LayerGrade.FAILED) {
                 String why = !sameFlavor
                         ? "端口 5901 仍在监听，但运行的是 " + Config.runningFlavor() + " 而非 " + cfg.flavorId
-                        : "端口 5901 可连但查不到桌面进程";
+                        : "端口 5901 可连但 " + reuseLayers.summary() + "，无法确认完整桌面";
                 writeStopDiagnostics(c, op, t0, true, reuseProbe, Config.runningFlavor(), why);
                 setState(c, op, RuntimeState.ERROR, "reuse-check", why + "，无法确认运行环境");
                 return new RuntimeResult(false, RuntimeResult.STOP_FAILED, RuntimeState.ERROR,
                         "reuse-check", why + "，请先清理残留再试", op.sid, elapsed(t0));
             }
 
-            // 复用已在运行的桌面（同系统、同几何）
+            // 复用已在运行的桌面（同系统、同几何）；桌面组件不全时只报 DEGRADED，不假报 RUNNING
+            RuntimeState reuseState = reuseLayers.allOk() ? RuntimeState.RUNNING : RuntimeState.DEGRADED;
             Config.setAppliedGeometry(want);
             Config.savePrefs(c);
-            setState(c, op, RuntimeState.RUNNING, "reuse", "复用已运行的桌面 " + want);
-            log(c, op, "reuse running desktop in " + elapsed(t0) + "ms");
-            return RuntimeResult.ok(RuntimeResult.OK_REUSED,
-                    "reuse", "复用已运行的桌面", op.sid, elapsed(t0));
+            setState(c, op, reuseState, "reuse", reuseLayers.allOk()
+                    ? ("复用已运行的桌面 " + want)
+                    : ("复用桌面但状态降级：" + reuseLayers.summary()));
+            log(c, op, "reuse running desktop in " + elapsed(t0) + "ms layers=" + reuseLayers.summary());
+            return new RuntimeResult(true, RuntimeResult.OK_REUSED, reuseState, "reuse",
+                    reuseLayers.allOk() ? "复用已运行的桌面" : "复用已运行的桌面（降级）",
+                    op.sid, elapsed(t0));
         } catch (Exception e) {
             String m = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
             setState(c, op, RuntimeState.FAILED, "exception", m);
@@ -695,10 +747,16 @@ public final class RuntimeManager {
             Config.setRunningFlavor(cfg.flavorId);
             Config.setAppliedGeometry(cfg.wantedGeometry());
             Config.savePrefs(c);
-            setState(c, op, RuntimeState.RUNNING, "ready", "桌面已就绪 " + cfg.wantedGeometry());
-            log(c, op, "restart ok in " + elapsed(t0) + "ms");
-            return RuntimeResult.ok(RuntimeResult.OK_STARTED,
-                    "ready", "桌面已就绪", op.sid, elapsed(t0));
+            RuntimeLayers readyLayers = RuntimeHealthChecker.check(c, OsFlavor.byId(cfg.flavorId)).layers;
+            layers = readyLayers;
+            RuntimeState readyState = readyLayers.allOk()
+                    ? RuntimeState.RUNNING : RuntimeState.DEGRADED;
+            setState(c, op, readyState, "ready", readyLayers.allOk()
+                    ? ("桌面已就绪 " + cfg.wantedGeometry())
+                    : ("桌面已就绪但状态降级：" + readyLayers.summary()));
+            log(c, op, "restart ok in " + elapsed(t0) + "ms layers=" + readyLayers.summary());
+            return new RuntimeResult(true, RuntimeResult.OK_STARTED, readyState, "ready",
+                    readyLayers.allOk() ? "桌面已就绪" : "桌面已就绪（降级）", op.sid, elapsed(t0));
         } catch (Exception e) {
             String m = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
             setState(c, op, RuntimeState.FAILED, "exception", m);
@@ -963,6 +1021,96 @@ public final class RuntimeManager {
 
     // ---------------------------------------------------------------- 内部：状态 / 日志 / 辅助
 
+    /**
+     * 1.35.0（RT-004）：启动成功后编排三层状态心跳。
+     * 首次在 25 秒后执行（避开 start-desktop.sh 收尾重启 xfwm4 的窗口），之后每 15 秒一次；
+     * 每次启动生成新 token，旧循环自动退出，不会并存多个心跳。
+     */
+    private static void scheduleSyncLoop(final Context c, final long opId) {
+        final long myGen = SYNC_GEN.incrementAndGet();
+        mismatchStreak = 0;
+        // 排障/真机验收钩子：SharedPreferences("linuxbox").debug_sync_interval_ms（1000~60000，默认 15000）
+        final int interval = Math.max(1000, Math.min(60000,
+                c.getSharedPreferences("linuxbox", android.content.Context.MODE_PRIVATE)
+                        .getInt("debug_sync_interval_ms", SYNC_INTERVAL_MS)));
+        MAIN.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                if (myGen != SYNC_GEN.get() || opId != GEN.get()) {
+                    mismatchStreak = 0;
+                    return;
+                }
+                RuntimeState s = state;
+                if (s != RuntimeState.RUNNING && s != RuntimeState.DEGRADED) {
+                    mismatchStreak = 0;
+                    return;
+                }
+                EXEC.execute(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            syncFromActual(c, sessionId);
+                        } catch (Exception ignored) {
+                        }
+                    }
+                });
+                MAIN.postDelayed(this, interval);
+            }
+        }, 25000);
+    }
+
+    /**
+     * 1.35.0（RT-004）：在 lb-runtime 上做一次三层实测并同步全局状态。
+     * 连续 2 次目标状态一致才切换，避免进程瞬时抖动造成状态来回跳变。
+     */
+    private static HealthReport syncFromActual(Context c, String sid) {
+        HealthReport report = RuntimeHealthChecker.checkAndLog(c);
+        RuntimeLayers fresh = report.layers;
+        layers = fresh;
+        Op cur = CURRENT.get();
+        if (cur != null && !cur.done) {
+            mismatchStreak = 0;
+            return report;
+        }
+        RuntimeState s = state;
+        if (s != RuntimeState.RUNNING && s != RuntimeState.DEGRADED) {
+            mismatchStreak = 0;
+            return report;
+        }
+        RuntimeState target = fresh.impliedState();
+        if (target == null || target == s) {
+            mismatchStreak = 0;
+            return report;
+        }
+        mismatchStreak++;
+        if (mismatchStreak < SYNC_DEBOUNCE) {
+            RuntimeLog.write(c, sid, "layer-sync", "pending " + s + "->" + target
+                    + " streak=" + mismatchStreak + "/" + SYNC_DEBOUNCE + " " + fresh.summary());
+            return report;
+        }
+        mismatchStreak = 0;
+        String before = s + " phase=" + statePhase;
+        if (target == RuntimeState.STOPPED) {
+            Config.setRunningFlavor("");
+            Config.savePrefs(c);
+            BACKEND.clearLocks(c);
+        }
+        state = target;
+        statePhase = "layer-sync";
+        stateMessage = "与实际状态同步：" + fresh.summary();
+        RuntimeLog.write(c, sid, "layer-sync", before + " -> " + target
+                + " reason=" + fresh.summary() + " | " + fresh.toText().replace('\n', ' '));
+        RuntimeLog.writeReport(c, "layer-sync.txt",
+                "time=" + new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(new Date())
+                        + " session=" + sid + "\n"
+                        + "before=" + before + " after=" + target + "\n"
+                        + "layers=" + fresh.summary() + "\n"
+                        + fresh.toText() + "\n"
+                        + "state=" + target + " phase=layer-sync msg=" + stateMessage + "\n\n"
+                        + report.toText());
+        return report;
+    }
+
     private static boolean isCancelled(Op op) {
         return op.cancelled.get() || op.id != GEN.get();
     }
@@ -1076,6 +1224,7 @@ public final class RuntimeManager {
             state = s;
             statePhase = ph;
             stateMessage = m;
+            mismatchStreak = 0;
         }
         RuntimeLog.write(c, op.sid, "state", (current ? "" : "stale ") + s + " phase=" + ph + " " + m);
     }

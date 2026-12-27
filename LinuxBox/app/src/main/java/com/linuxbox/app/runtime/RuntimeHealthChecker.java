@@ -23,6 +23,9 @@ import java.io.InputStreamReader;
  *   6. 桌面启动脚本存在且可执行
  *   7. 是否存在重复桌面进程 / 重复桌面会话
  *
+ * 1.35.0（RT-004）：在细项之外额外产出 Runtime / Display / Desktop 三层结论（{@link RuntimeLayers}），
+ * 供 RuntimeManager 把全局运行状态与实际系统状态同步；本类自身仍只读检测，不直接修改状态。
+ *
  * 只读检测，不修改任何状态，可在任意线程调用。
  *
  * 注意：Android 的 ps 会把僵尸进程打成 "[xfwm4] [xfwm4]"，它们不占内存、不会再干活，
@@ -65,6 +68,7 @@ public final class RuntimeHealthChecker {
         int vncWrapper = psOk ? countArgs(ps, "perl", "vncserver") : -1;
         int xfwm = psOk ? countByName(ps, "xfwm4") : -1;
         int xfdesk = psOk ? countByName(ps, "xfdesktop") : -1;
+        int panel = psOk ? countByName(ps, "xfce4-panel") : -1;
         int dock = psOk ? countArgs(ps, "python3", "dock[.]py") : -1;
         int menubar = psOk ? countArgs(ps, "python3", "menubar[.]py") : -1;
         int desktopSessions = psOk ? countProotDesktopSessions(ps) : -1;
@@ -180,7 +184,84 @@ public final class RuntimeHealthChecker {
                     parts == 0 ? "无 .part 文件" : parts + " 个 .part 文件");
         }
 
+        // 1.35.0（RT-004）：三层结论 —— Runtime / Display / Desktop
+        r.layers = evaluateLayers(bash, release, start.exists() && start.canExecute(),
+                psOk, port, desktopSessions, xProc, xfwm, xfdesk, dock, menubar, panel);
         return r;
+    }
+
+    /**
+     * 基于同一次 ps 采样推导三层状态，避免重复扫描进程造成不一致。
+     * 桌面 OK 基线按真机 1.34/1.35 实测：xfwm4=1 + dock=1 + menubar=1（xfdesktop / panel 为可选组件）。
+     */
+    static RuntimeLayers evaluateLayers(boolean bash, boolean release, boolean startOk,
+                                        boolean psOk, boolean port, int desktopSessions,
+                                        int xProc, int xfwm, int xfdesk, int dock,
+                                        int menubar, int panel) {
+        String base = "bash=" + (bash ? "有" : "无") + " os-release=" + (release ? "有" : "无")
+                + " 启动脚本=" + (startOk ? "可执行" : "异常");
+
+        LayerGrade runtimeGrade;
+        String runtimeDetail;
+        if (!bash || !release || !startOk) {
+            runtimeGrade = LayerGrade.FAILED;
+            runtimeDetail = base + "（rootfs/初始化不完整）";
+        } else if (!psOk) {
+            runtimeGrade = LayerGrade.UNKNOWN;
+            runtimeDetail = base + "，ps 不可用";
+        } else if (desktopSessions <= 0) {
+            runtimeGrade = LayerGrade.FAILED;
+            runtimeDetail = base + "，proot 桌面会话=0";
+        } else if (desktopSessions > 1) {
+            runtimeGrade = LayerGrade.DEGRADED;
+            runtimeDetail = base + "，proot 桌面会话=" + desktopSessions + "（重复）";
+        } else {
+            runtimeGrade = LayerGrade.OK;
+            runtimeDetail = base + "，proot 桌面会话=1";
+        }
+
+        LayerGrade displayGrade;
+        String displayDetail = "5901=" + (port ? "OPEN" : "CLOSED") + " X/VNC=" + xProc;
+        if (!psOk) {
+            displayGrade = port ? LayerGrade.DEGRADED : LayerGrade.UNKNOWN;
+            displayDetail += "，ps 不可用";
+        } else if (port && xProc == 1) {
+            displayGrade = LayerGrade.OK;
+        } else if (!port && xProc <= 0) {
+            displayGrade = LayerGrade.FAILED;
+        } else {
+            displayGrade = LayerGrade.DEGRADED;
+            if (port) {
+                displayDetail += "（端口在但无 X/VNC 进程）";
+            } else if (xProc > 1) {
+                displayDetail += "（X/VNC 重复）";
+            } else {
+                displayDetail += "（X/VNC 进程在但端口连不上）";
+            }
+        }
+
+        LayerGrade desktopGrade;
+        String desktopDetail = "xfwm4=" + xfwm + " xfdesktop=" + xfdesk
+                + " dock=" + dock + " menubar=" + menubar + " panel=" + panel;
+        if (!psOk) {
+            desktopGrade = port ? LayerGrade.DEGRADED : LayerGrade.UNKNOWN;
+            desktopDetail += "，ps 不可用";
+        } else if (xfwm > 1 || xfdesk > 1 || dock > 1 || menubar > 1) {
+            desktopGrade = LayerGrade.FAILED;
+            desktopDetail += "（桌面组件重复）";
+        } else if (!port || xfwm <= 0) {
+            desktopGrade = LayerGrade.FAILED;
+            desktopDetail += "（窗口管理器缺失 / 显示未就绪）";
+        } else if (dock == 1 && menubar == 1) {
+            desktopGrade = LayerGrade.OK;
+            desktopDetail += "（XFCE + Dock + 顶栏到位）";
+        } else {
+            desktopGrade = LayerGrade.DEGRADED;
+            desktopDetail += "（Dock / 顶栏未完全到位）";
+        }
+
+        return new RuntimeLayers(runtimeGrade, runtimeDetail,
+                displayGrade, displayDetail, desktopGrade, desktopDetail);
     }
 
     /** 执行一次健康检查并写入 files/linux/logs/health.txt + runtime.log */

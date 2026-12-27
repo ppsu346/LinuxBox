@@ -10,6 +10,8 @@ public final class HealthReport {
     public final String flavorId;
     public final String sessionId;
     public final long timeMs;
+    /** 1.35.0（RT-004）：Runtime / Display / Desktop 三层实测结论 */
+    public RuntimeLayers layers = RuntimeLayers.unknown();
 
     public HealthReport(String flavorId, String sessionId) {
         this.flavorId = flavorId;
@@ -55,7 +57,10 @@ public final class HealthReport {
                         java.util.Locale.US).format(new java.util.Date(timeMs)))
                 .append('\n');
         sb.append("结论：").append(healthy() ? (warnCount() == 0 ? "正常" : "可用（有告警）") : "异常")
-                .append("（失败 ").append(failCount()).append(" 项，告警 ").append(warnCount()).append(" 项）\n");
+                .append("（失败 ").append(failCount()).append(" 项，告警 ").append(warnCount()).append(" 项）")
+                .append(" 分层：").append(layers.summary()).append('\n');
+        sb.append("--- 三层状态（RT-004）---\n").append(layers.toText()).append('\n');
+        sb.append("--- 检查明细 ---\n");
         for (HealthItem i : items) {
             sb.append(i.line()).append('\n');
         }
