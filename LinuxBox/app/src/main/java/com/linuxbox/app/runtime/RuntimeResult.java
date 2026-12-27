@@ -1,0 +1,52 @@
+package com.linuxbox.app.runtime;
+
+/**
+ * 1.34.0：生命周期动作的结果。
+ *
+ * 带上明确的 code，调用方据此给出原本的界面提示（文案保持 1.33.7 不变）：
+ *   OK_STARTED / OK_REUSED / TIMEOUT / STALE_GEOMETRY / STOPPED / EXCEPTION
+ */
+public final class RuntimeResult {
+
+    public static final String OK_STARTED = "OK_STARTED";
+    public static final String OK_REUSED = "OK_REUSED";
+    public static final String TIMEOUT = "TIMEOUT";
+    public static final String STALE_GEOMETRY = "STALE_GEOMETRY";
+    public static final String STOPPED = "STOPPED";
+    public static final String EXCEPTION = "EXCEPTION";
+
+    public final boolean ok;
+    public final String code;
+    public final RuntimeState state;
+    /** 失败阶段：prepare / stop-old / launch / wait-port / stop / health */
+    public final String phase;
+    public final String message;
+    public final String sessionId;
+    public final long elapsedMs;
+
+    public RuntimeResult(boolean ok, String code, RuntimeState state, String phase,
+                         String message, String sessionId, long elapsedMs) {
+        this.ok = ok;
+        this.code = code;
+        this.state = state;
+        this.phase = phase;
+        this.message = message == null ? "" : message;
+        this.sessionId = sessionId;
+        this.elapsedMs = elapsedMs;
+    }
+
+    public static RuntimeResult ok(String code, String phase, String message, String sessionId, long elapsedMs) {
+        return new RuntimeResult(true, code, RuntimeState.RUNNING, phase, message, sessionId, elapsedMs);
+    }
+
+    public static RuntimeResult fail(String code, String phase, String message, String sessionId, long elapsedMs) {
+        return new RuntimeResult(false, code, RuntimeState.FAILED, phase, message, sessionId, elapsedMs);
+    }
+
+    @Override
+    public String toString() {
+        return "RuntimeResult{ok=" + ok + ", code=" + code + ", state=" + state
+                + ", phase=" + phase + ", msg=" + message + ", session=" + sessionId
+                + ", " + elapsedMs + "ms}";
+    }
+}

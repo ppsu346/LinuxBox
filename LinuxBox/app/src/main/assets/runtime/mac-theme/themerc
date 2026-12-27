@@ -1,0 +1,20 @@
+# LinuxBox ? macOS ???????1.15.0?? 1.33x ???
+active_text_color=#F2F4F8
+active_text_shadow_color=#000000
+inactive_text_color=#B9BEC7
+inactive_text_shadow_color=#000000
+title_shadow_active=false
+title_shadow_inactive=false
+full_width_title=true
+title_vertical_offset_active=2
+title_vertical_offset_inactive=2
+button_offset=8
+button_spacing=2
+maximized_offset=0
+shadow_delta_height=6
+shadow_delta_width=12
+shadow_delta_x=0
+shadow_delta_y=-12
+shadow_opacity=58
+show_app_icon=false
+show_popup_shadow=true

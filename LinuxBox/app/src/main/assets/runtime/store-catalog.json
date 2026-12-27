@@ -1,0 +1,677 @@
+[
+  {
+    "id": "vscode",
+    "name": "VS Code 代码编辑器",
+    "desc": "微软出品的主流代码编辑器，带 Python 扩展、Pylance 补全与中文界面",
+    "cat": "dev",
+    "icon": "accessories-text-editor",
+    "pacman": "@vscode",
+    "apt": "@vscode",
+    "probe": [
+      "/opt/vscode/bin/code"
+    ],
+    "run": "/root/vscode.sh",
+    "note": "约 340 MB · 联网安装"
+  },
+  {
+    "id": "python",
+    "name": "Python 3 开发环境",
+    "desc": "Python 3 + pip（已配清华 PyPI 镜像），写脚本、装第三方库都靠它",
+    "cat": "dev",
+    "icon": "applications-development",
+    "pacman": "python-pip",
+    "apt": "python3-pip",
+    "probe": [
+      "/usr/bin/pip",
+      "/usr/bin/pip3"
+    ],
+    "run": "",
+    "note": "约 30 MB"
+  },
+  {
+    "id": "git",
+    "name": "Git 版本控制",
+    "desc": "代码版本管理，VS Code 的源代码管理面板依赖它",
+    "cat": "dev",
+    "icon": "applications-development",
+    "pacman": "git",
+    "apt": "git",
+    "probe": [
+      "/usr/bin/git"
+    ],
+    "run": "",
+    "note": "约 40 MB"
+  },
+  {
+    "id": "nodejs",
+    "name": "Node.js 运行环境",
+    "desc": "JavaScript 运行时与 npm，写前端 / 脚本用",
+    "cat": "dev",
+    "icon": "applications-development",
+    "pacman": "nodejs npm",
+    "apt": "nodejs npm",
+    "probe": [
+      "/usr/bin/node"
+    ],
+    "run": "",
+    "note": "约 60 MB"
+  },
+  {
+    "id": "geany",
+    "name": "Geany 轻量 IDE",
+    "desc": "启动快、吃内存少的代码编辑器，支持中文与语法高亮",
+    "cat": "dev",
+    "icon": "accessories-text-editor",
+    "pacman": "geany",
+    "apt": "geany",
+    "probe": [
+      "/usr/bin/geany"
+    ],
+    "run": "/usr/bin/geany",
+    "note": "约 15 MB"
+  },
+  {
+    "id": "codeblocks",
+    "name": "Code::Blocks（C/C++ IDE）",
+    "desc": "写 C / C++ 的图形化 IDE，自带 gcc 支持",
+    "cat": "dev",
+    "icon": "applications-development",
+    "pacman": "codeblocks",
+    "apt": "codeblocks",
+    "probe": [
+      "/usr/bin/codeblocks"
+    ],
+    "run": "/usr/bin/codeblocks",
+    "note": "约 60 MB"
+  },
+  {
+    "id": "neovim",
+    "name": "Neovim 编辑器",
+    "desc": "终端里的现代 Vim，在终端中敲 nvim 使用",
+    "cat": "dev",
+    "icon": "utilities-terminal",
+    "pacman": "neovim",
+    "apt": "neovim",
+    "probe": [
+      "/usr/bin/nvim"
+    ],
+    "run": "",
+    "note": "约 20 MB"
+  },
+  {
+    "id": "vim",
+    "name": "Vim 编辑器",
+    "desc": "经典终端编辑器，在终端中敲 vim 使用",
+    "cat": "dev",
+    "icon": "utilities-terminal",
+    "pacman": "vim",
+    "apt": "vim",
+    "probe": [
+      "/usr/bin/vim"
+    ],
+    "run": "",
+    "note": "约 10 MB"
+  },
+  {
+    "id": "tmux",
+    "name": "tmux 终端复用",
+    "desc": "一个终端窗口分成多个会话，跑服务、看日志方便",
+    "cat": "dev",
+    "icon": "utilities-terminal",
+    "pacman": "tmux",
+    "apt": "tmux",
+    "probe": [
+      "/usr/bin/tmux"
+    ],
+    "run": "",
+    "note": "约 2 MB"
+  },
+  {
+    "id": "meld",
+    "name": "Meld 文件对比",
+    "desc": "图形化对比两份代码 / 目录的差异",
+    "cat": "dev",
+    "icon": "applications-development",
+    "pacman": "meld",
+    "apt": "meld",
+    "probe": [
+      "/usr/bin/meld"
+    ],
+    "run": "/usr/bin/meld",
+    "note": "约 10 MB"
+  },
+  {
+    "id": "go",
+    "name": "Go 语言工具链",
+    "desc": "Go 编译器与标准库",
+    "cat": "dev",
+    "icon": "applications-development",
+    "pacman": "go",
+    "apt": "golang",
+    "probe": [
+      "/usr/bin/go"
+    ],
+    "run": "",
+    "note": "约 250 MB"
+  },
+  {
+    "id": "rust",
+    "name": "Rust 工具链（rustup）",
+    "desc": "Rust 编译器管理工具，装完用 rustup 装工具链",
+    "cat": "dev",
+    "icon": "applications-development",
+    "pacman": "rustup",
+    "apt": "rustup",
+    "probe": [
+      "/usr/bin/rustup"
+    ],
+    "run": "",
+    "note": "约 10 MB"
+  },
+  {
+    "id": "jdk17",
+    "name": "OpenJDK 17",
+    "desc": "Java 运行与编译环境",
+    "cat": "dev",
+    "icon": "applications-development",
+    "pacman": "jdk17-openjdk",
+    "apt": "openjdk-17-jdk",
+    "probe": [
+      "/usr/bin/java"
+    ],
+    "run": "",
+    "note": "约 200 MB"
+  },
+  {
+    "id": "libreoffice",
+    "name": "LibreOffice 办公套件",
+    "desc": "文档 / 表格 / 演示三件套，中文界面",
+    "cat": "office",
+    "icon": "applications-office",
+    "pacman": "libreoffice-fresh",
+    "apt": "libreoffice-writer libreoffice-calc libreoffice-impress libreoffice-gtk3",
+    "probe": [
+      "/usr/bin/libreoffice"
+    ],
+    "run": "/usr/bin/libreoffice",
+    "note": "约 400 MB"
+  },
+  {
+    "id": "evince",
+    "name": "文档查看器 Evince",
+    "desc": "看 PDF、漫画、电子书",
+    "cat": "office",
+    "icon": "x-office-document",
+    "pacman": "evince",
+    "apt": "evince",
+    "probe": [
+      "/usr/bin/evince"
+    ],
+    "run": "/usr/bin/evince",
+    "note": "约 20 MB"
+  },
+  {
+    "id": "mousepad",
+    "name": "Mousepad 记事本",
+    "desc": "轻量文本编辑器，随手记东西、改配置",
+    "cat": "office",
+    "icon": "accessories-text-editor",
+    "pacman": "mousepad",
+    "apt": "mousepad",
+    "probe": [
+      "/usr/bin/mousepad"
+    ],
+    "run": "/usr/bin/mousepad",
+    "note": "约 3 MB"
+  },
+  {
+    "id": "file-roller",
+    "name": "归档管理器",
+    "desc": "zip / 7z / rar 解压与打包",
+    "cat": "office",
+    "icon": "package-x-generic",
+    "pacman": "file-roller",
+    "apt": "file-roller",
+    "probe": [
+      "/usr/bin/file-roller"
+    ],
+    "run": "/usr/bin/file-roller",
+    "note": "约 10 MB"
+  },
+  {
+    "id": "screenshot",
+    "name": "截图工具",
+    "desc": "区域截图、延时截图，存到主文件夹",
+    "cat": "office",
+    "icon": "applets-screenshooter",
+    "pacman": "xfce4-screenshooter",
+    "apt": "xfce4-screenshooter",
+    "probe": [
+      "/usr/bin/xfce4-screenshooter"
+    ],
+    "run": "/usr/bin/xfce4-screenshooter",
+    "note": "约 2 MB"
+  },
+  {
+    "id": "galculator",
+    "name": "计算器",
+    "desc": "触控友好的科学计算器",
+    "cat": "office",
+    "icon": "accessories-calculator",
+    "pacman": "galculator",
+    "apt": "galculator",
+    "probe": [
+      "/usr/bin/galculator"
+    ],
+    "run": "/usr/bin/galculator",
+    "note": "约 1 MB"
+  },
+  {
+    "id": "fcitx5",
+    "name": "中文输入法 fcitx5",
+    "desc": "拼音输入法（实验：proot 里需要手动启动 fcitx5）",
+    "cat": "office",
+    "icon": "input-keyboard",
+    "pacman": "fcitx5 fcitx5-chinese-addons",
+    "apt": "fcitx5 fcitx5-chinese-addons",
+    "probe": [
+      "/usr/bin/fcitx5"
+    ],
+    "run": "/usr/bin/fcitx5",
+    "note": "约 20 MB · 实验"
+  },
+  {
+    "id": "onboard",
+    "name": "屏幕虚拟键盘 onboard",
+    "desc": "平板打字用的屏幕键盘（实验）",
+    "cat": "office",
+    "icon": "input-keyboard",
+    "pacman": "onboard",
+    "apt": "onboard",
+    "probe": [
+      "/usr/bin/onboard"
+    ],
+    "run": "/usr/bin/onboard",
+    "note": "约 3 MB · 实验"
+  },
+  {
+    "id": "vlc",
+    "name": "VLC 媒体播放器",
+    "desc": "几乎什么格式都能播的视频播放器",
+    "cat": "media",
+    "icon": "multimedia-player",
+    "pacman": "vlc",
+    "apt": "vlc",
+    "probe": [
+      "/usr/bin/vlc"
+    ],
+    "run": "/usr/bin/vlc",
+    "note": "约 60 MB"
+  },
+  {
+    "id": "mpv",
+    "name": "mpv 视频播放器",
+    "desc": "轻量、省资源的播放器，看高清更顺",
+    "cat": "media",
+    "icon": "video-x-generic",
+    "pacman": "mpv",
+    "apt": "mpv",
+    "probe": [
+      "/usr/bin/mpv"
+    ],
+    "run": "/usr/bin/mpv",
+    "note": "约 30 MB"
+  },
+  {
+    "id": "audacious",
+    "name": "Audacious 音乐播放器",
+    "desc": "小巧的音乐播放器",
+    "cat": "media",
+    "icon": "audio-x-generic",
+    "pacman": "audacious",
+    "apt": "audacious",
+    "probe": [
+      "/usr/bin/audacious"
+    ],
+    "run": "/usr/bin/audacious",
+    "note": "约 10 MB"
+  },
+  {
+    "id": "audacity",
+    "name": "Audacity 音频编辑",
+    "desc": "录音、降噪、剪辑",
+    "cat": "media",
+    "icon": "audio-x-generic",
+    "pacman": "audacity",
+    "apt": "audacity",
+    "probe": [
+      "/usr/bin/audacity"
+    ],
+    "run": "/usr/bin/audacity",
+    "note": "约 40 MB"
+  },
+  {
+    "id": "shotwell",
+    "name": "Shotwell 照片管理",
+    "desc": "整理、浏览、简单修图",
+    "cat": "media",
+    "icon": "image-x-generic",
+    "pacman": "shotwell",
+    "apt": "shotwell",
+    "probe": [
+      "/usr/bin/shotwell"
+    ],
+    "run": "/usr/bin/shotwell",
+    "note": "约 20 MB"
+  },
+  {
+    "id": "chromium",
+    "name": "网页浏览器（一键装）",
+    "desc": "上网浏览网页：Ubuntu / Mint 装 Falkon(QtWebEngine) 全屏可用，CachyOS 装 Chromium；装完桌面与 Dock 自动出现图标",
+    "cat": "net",
+    "icon": "web-browser",
+    "pacman": "chromium",
+    "apt": "falkon",
+    "probe": [
+      "/usr/bin/falkon",
+      "/usr/bin/chromium",
+      "/usr/bin/epiphany"
+    ],
+    "run": "/root/browser.sh",
+    "note": "约 180 MB · 联网安装"
+  },
+  {
+    "id": "epiphany",
+    "name": "Epiphany 网页浏览器",
+    "desc": "GNOME Web，轻量浏览器（备用）",
+    "cat": "net",
+    "icon": "web-browser",
+    "pacman": "epiphany",
+    "apt": "epiphany-browser",
+    "probe": [
+      "/usr/bin/epiphany"
+    ],
+    "run": "/usr/bin/epiphany",
+    "note": "约 40 MB"
+  },
+  {
+    "id": "filezilla",
+    "name": "FileZilla FTP 客户端",
+    "desc": "传文件到服务器 / NAS",
+    "cat": "net",
+    "icon": "network-workgroup",
+    "pacman": "filezilla",
+    "apt": "filezilla",
+    "probe": [
+      "/usr/bin/filezilla"
+    ],
+    "run": "/usr/bin/filezilla",
+    "note": "约 20 MB"
+  },
+  {
+    "id": "transmission",
+    "name": "Transmission 下载器",
+    "desc": "BT / 磁力链接下载",
+    "cat": "net",
+    "icon": "network-workgroup",
+    "pacman": "transmission-gtk",
+    "apt": "transmission-gtk",
+    "probe": [
+      "/usr/bin/transmission-gtk"
+    ],
+    "run": "/usr/bin/transmission-gtk",
+    "note": "约 8 MB"
+  },
+  {
+    "id": "qbittorrent",
+    "name": "qBittorrent 下载器",
+    "desc": "功能更全的 BT 下载器",
+    "cat": "net",
+    "icon": "network-workgroup",
+    "pacman": "qbittorrent",
+    "apt": "qbittorrent",
+    "probe": [
+      "/usr/bin/qbittorrent"
+    ],
+    "run": "/usr/bin/qbittorrent",
+    "note": "约 30 MB"
+  },
+  {
+    "id": "aria2",
+    "name": "aria2 命令行下载器",
+    "desc": "终端里的多线程下载工具，敲 aria2c 使用",
+    "cat": "net",
+    "icon": "network-workgroup",
+    "pacman": "aria2",
+    "apt": "aria2",
+    "probe": [
+      "/usr/bin/aria2c"
+    ],
+    "run": "",
+    "note": "约 5 MB"
+  },
+  {
+    "id": "thunderbird",
+    "name": "Thunderbird 邮件客户端",
+    "desc": "收发邮件、日历",
+    "cat": "net",
+    "icon": "internet-mail",
+    "pacman": "thunderbird",
+    "apt": "thunderbird",
+    "probe": [
+      "/usr/bin/thunderbird"
+    ],
+    "run": "/usr/bin/thunderbird",
+    "note": "约 150 MB"
+  },
+  {
+    "id": "remmina",
+    "name": "Remmina 远程桌面",
+    "desc": "VNC / RDP 连电脑",
+    "cat": "net",
+    "icon": "computer",
+    "pacman": "remmina",
+    "apt": "remmina",
+    "probe": [
+      "/usr/bin/remmina"
+    ],
+    "run": "/usr/bin/remmina",
+    "note": "约 15 MB"
+  },
+  {
+    "id": "gimp",
+    "name": "GIMP 图像编辑",
+    "desc": "修图、抠图、批处理",
+    "cat": "gfx",
+    "icon": "applications-graphics",
+    "pacman": "gimp",
+    "apt": "gimp",
+    "probe": [
+      "/usr/bin/gimp"
+    ],
+    "run": "/usr/bin/gimp",
+    "note": "约 120 MB"
+  },
+  {
+    "id": "inkscape",
+    "name": "Inkscape 矢量绘图",
+    "desc": "SVG 矢量设计",
+    "cat": "gfx",
+    "icon": "applications-graphics",
+    "pacman": "inkscape",
+    "apt": "inkscape",
+    "probe": [
+      "/usr/bin/inkscape"
+    ],
+    "run": "/usr/bin/inkscape",
+    "note": "约 90 MB"
+  },
+  {
+    "id": "blender",
+    "name": "Blender 3D 建模",
+    "desc": "专业 3D 建模 / 雕刻 / 动画 / 渲染，已配中文界面与平板缩放（Ubuntu / Mint 可装；CachyOS 的 Arch 源里没有这个包）",
+    "cat": "gfx",
+    "icon": "applications-graphics",
+    "pacman": "",
+    "apt": "blender",
+    "probe": [
+      "/usr/bin/blender"
+    ],
+    "run": "/root/blender.sh",
+    "note": "约 380 MB · 仅 Ubuntu / Mint"
+  },
+  {
+    "id": "krita",
+    "name": "Krita 数字绘画",
+    "desc": "像 Procreate 一样画画的绘画软件",
+    "cat": "gfx",
+    "icon": "applications-graphics",
+    "pacman": "krita",
+    "apt": "krita",
+    "probe": [
+      "/usr/bin/krita"
+    ],
+    "run": "/usr/bin/krita",
+    "note": "约 200 MB"
+  },
+  {
+    "id": "flameshot",
+    "name": "Flameshot 截图标注",
+    "desc": "截图后直接画框、打码、加字",
+    "cat": "gfx",
+    "icon": "applets-screenshooter",
+    "pacman": "flameshot",
+    "apt": "flameshot",
+    "probe": [
+      "/usr/bin/flameshot"
+    ],
+    "run": "/usr/bin/flameshot",
+    "note": "约 5 MB"
+  },
+  {
+    "id": "ristretto",
+    "name": "Ristretto 图片查看器",
+    "desc": "快速翻看本地图片",
+    "cat": "gfx",
+    "icon": "image-x-generic",
+    "pacman": "ristretto",
+    "apt": "ristretto",
+    "probe": [
+      "/usr/bin/ristretto"
+    ],
+    "run": "/usr/bin/ristretto",
+    "note": "约 3 MB"
+  },
+  {
+    "id": "gthumb",
+    "name": "gThumb 图片浏览器",
+    "desc": "带缩略图墙的看图工具",
+    "cat": "gfx",
+    "icon": "image-x-generic",
+    "pacman": "gthumb",
+    "apt": "gthumb",
+    "probe": [
+      "/usr/bin/gthumb"
+    ],
+    "run": "/usr/bin/gthumb",
+    "note": "约 10 MB"
+  },
+  {
+    "id": "thunar",
+    "name": "Thunar 文件管理器",
+    "desc": "桌面自带的文件管理器",
+    "cat": "sys",
+    "icon": "system-file-manager",
+    "pacman": "thunar",
+    "apt": "thunar",
+    "probe": [
+      "/usr/bin/thunar"
+    ],
+    "run": "/usr/bin/thunar",
+    "note": "约 10 MB"
+  },
+  {
+    "id": "xterm",
+    "name": "xterm 终端",
+    "desc": "桌面 Dock 上「终端」用的就是它",
+    "cat": "sys",
+    "icon": "utilities-terminal",
+    "pacman": "xterm",
+    "apt": "xterm",
+    "probe": [
+      "/usr/bin/xterm"
+    ],
+    "run": "/usr/bin/xterm",
+    "note": "约 2 MB"
+  },
+  {
+    "id": "taskmanager",
+    "name": "任务管理器",
+    "desc": "图形化看进程、CPU 与内存占用",
+    "cat": "sys",
+    "icon": "utilities-system-monitor",
+    "pacman": "xfce4-taskmanager",
+    "apt": "xfce4-taskmanager",
+    "probe": [
+      "/usr/bin/xfce4-taskmanager"
+    ],
+    "run": "/usr/bin/xfce4-taskmanager",
+    "note": "约 1 MB"
+  },
+  {
+    "id": "htop",
+    "name": "htop 进程监视器",
+    "desc": "终端里的任务管理器，敲 htop 使用",
+    "cat": "sys",
+    "icon": "utilities-system-monitor",
+    "pacman": "htop",
+    "apt": "htop",
+    "probe": [
+      "/usr/bin/htop"
+    ],
+    "run": "",
+    "note": "约 1 MB"
+  },
+  {
+    "id": "baobab",
+    "name": "磁盘占用分析",
+    "desc": "看哪个文件夹最占空间",
+    "cat": "sys",
+    "icon": "drive-harddisk",
+    "pacman": "baobab",
+    "apt": "baobab",
+    "probe": [
+      "/usr/bin/baobab"
+    ],
+    "run": "/usr/bin/baobab",
+    "note": "约 5 MB"
+  },
+  {
+    "id": "fastfetch",
+    "name": "fastfetch 系统信息",
+    "desc": "终端里打印系统配置，敲 fastfetch 使用",
+    "cat": "sys",
+    "icon": "utilities-system-monitor",
+    "pacman": "fastfetch",
+    "apt": "fastfetch",
+    "probe": [
+      "/usr/bin/fastfetch"
+    ],
+    "run": "",
+    "note": "约 1 MB"
+  },
+  {
+    "id": "keepassxc",
+    "name": "KeePassXC 密码管理",
+    "desc": "本地保存各类账号密码",
+    "cat": "sys",
+    "icon": "dialog-password",
+    "pacman": "keepassxc",
+    "apt": "keepassxc",
+    "probe": [
+      "/usr/bin/keepassxc"
+    ],
+    "run": "/usr/bin/keepassxc",
+    "note": "约 20 MB"
+  }
+]
