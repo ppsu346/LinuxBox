@@ -131,6 +131,7 @@ if ($LASTEXITCODE -ne 0) { throw "zipalign 失败" }
 Write-Host "[7/7] 签名 (apksigner)" -ForegroundColor Cyan
 $ks = Join-Path $ProjectRoot "keystore\linuxbox.jks"
 if (-not (Test-Path $ks)) {
+    Write-Host "未找到 keystore\linuxbox.jks：将生成新的签名密钥（新密钥签出的 APK 不能覆盖安装旧版本）" -ForegroundColor Yellow
     New-Item -ItemType Directory -Path (Split-Path $ks) -Force | Out-Null
     & "$env:JAVA_HOME\bin\keytool.exe" -genkeypair -v `
         -keystore $ks -alias linuxbox -keyalg RSA -keysize 2048 -validity 10950 `

@@ -29,6 +29,7 @@ import com.linuxbox.app.runtime.RuntimeManager;
 import com.linuxbox.app.runtime.RuntimeResult;
 
 import java.io.File;
+import java.lang.ref.WeakReference;
 
 /**
  * 首页：选系统 → 装系统 → 进桌面。
@@ -783,107 +784,150 @@ public class MainActivity extends Activity implements Installer.Callback {
 
         // 1.34.0（RT-002）：启动 / 复用 / 停旧桌面 / 等端口 / 写运行标记全部交给 RuntimeManager，
         // 首页这里只负责界面日志、进度与失败提示（文案与 1.33.7 保持一致）
+        // 1.35.0（RT-001）：生命周期动作只在 RuntimeManager 的后台执行器里跑，这里不再 new Thread；
+        // 回调已被切回主线程，监听器用弱引用持有界面，Activity 销毁后后台任务不会拖住它
         final RuntimeConfig cfg = RuntimeConfig.forScreen(this, 175);
+        final WeakReference<MainActivity> self = new WeakReference<MainActivity>(this);
+        final Context app = getApplicationContext();
+        RuntimeManager.get(app).start(app, cfg, enterListener(self));
+    }
+
+    /** 1.35.0（RT-001）：静态工厂创建监听器 —— 匿名类不捕获 MainActivity.this，只拿弱引用 */
+    private static RuntimeListener enterListener(final WeakReference<MainActivity> self) {
+        return new RuntimeListener() {
+            @Override
+            public void onLog(String line) {
+                MainActivity a = self.get();
+                if (a != null) {
+                    a.appendLog(line);
+                }
+            }
+
+            @Override
+            public void onProgress(int percent, String status) {
+                MainActivity a = self.get();
+                if (a != null) {
+                    a.progress(percent, status);
+                }
+            }
+
+            @Override
+            public void onFinished(RuntimeResult r) {
+                MainActivity a = self.get();
+                if (a != null) {
+                    a.onEnterDesktopResult(r);
+                }
+            }
+        };
+    }
+
+    /** 1.35.0（RT-001）：进入桌面的结果（主线程回调；RuntimeManager 已保证线程） */
+    private void onEnterDesktopResult(final RuntimeResult r) {
+        if (RuntimeResult.CANCELLED.equals(r.code)) {
+            // 被新的操作取代（切换系统 / 停止 / 重新启动）：界面交给新操作，不弹错误
+            busy = false;
+            if (page == PAGE_SETUP) {
+                showHome();
+            }
+            return;
+        }
+        if (r.ok) {
+            busy = false;
+            enteredDesktop = true;
+            // 先把首页铺回底下，用户从桌面返回时不会停在进度页
+            showHome();
+            startActivity(new Intent(MainActivity.this, DesktopActivity.class));
+            return;
+        }
+        busy = false;
+        if (RuntimeResult.TIMEOUT.equals(r.code)) {
+            // 失败时保留 1.33.7 的排查输出：把容器里的 VNC 日志尾巴打到界面上
+            startTimeoutDiagnostics(new WeakReference<MainActivity>(this), getApplicationContext());
+        } else if (RuntimeResult.STALE_GEOMETRY.equals(r.code)) {
+            showHome();
+            LbDialog.info(this, accent(), "旧桌面还在运行",
+                    "系统没能关掉上一次的桌面进程，所以新的 "
+                            + Config.lastGeometry() + " 分辨率没有应用。\n\n"
+                            + "再点一次「进入桌面」通常就会重来一遍；\n"
+                            + "还不行就长按「打开终端」执行：\n"
+                            + "sh /root/start-desktop.sh " + Config.lastGeometry()
+                            + " " + Config.dpiValue());
+        } else {
+            appendLog("✗ 进入桌面失败：" + r.message);
+            showHome();
+            LbDialog.info(this, accent(), "进入桌面失败", r.message);
+        }
+    }
+
+    /** 1.35.0（RT-001）：超时诊断（截 VNC 日志尾巴）在静态方法里起线程，不持有 Activity */
+    private static void startTimeoutDiagnostics(final WeakReference<MainActivity> self, final Context app) {
         new Thread(new Runnable() {
             @Override
             public void run() {
-                RuntimeResult got;
+                final Handler main = new Handler(Looper.getMainLooper());
                 try {
-                    got = RuntimeManager.get(MainActivity.this).start(MainActivity.this, cfg, new RuntimeListener() {
-                        @Override
-                        public void onLog(String line) {
-                            appendLog(line);
-                        }
-
-                        @Override
-                        public void onProgress(int percent, String status) {
-                            progress(percent, status);
-                        }
-                    });
-                } catch (Exception e) {
-                    final String m = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
-                    got = RuntimeResult.fail(RuntimeResult.EXCEPTION, "exception", m, "-", 0);
-                }
-                final RuntimeResult r = got;
-                if (r.ok) {
-                    busy = false;
-                    enteredDesktop = true;
-                    ui.post(new Runnable() {
-                        @Override
-                        public void run() {
-                            // 先把首页铺回底下，用户从桌面返回时不会停在进度页
-                            showHome();
-                            startActivity(new Intent(MainActivity.this, DesktopActivity.class));
-                        }
-                    });
-                    return;
-                }
-                busy = false;
-                if (RuntimeResult.TIMEOUT.equals(r.code)) {
-                    // 失败时保留 1.33.7 的排查输出：把容器里的 VNC 日志尾巴打到界面上
-                    new Thread(new Runnable() {
-                        @Override
-                        public void run() {
-                            try {
-                                ProotShell.run(MainActivity.this,
-                                        "tail -25 /tmp/vnc.log 2>/dev/null",
-                                        new ProotShell.LineListener() {
-                                            @Override
-                                            public void onLine(String line) {
-                                                appendLog(line);
-                                            }
-                                        });
-                            } catch (Exception ignored) {
-                            }
-                            ui.post(new Runnable() {
+                    ProotShell.run(app,
+                            "tail -25 /tmp/vnc.log 2>/dev/null",
+                            new ProotShell.LineListener() {
                                 @Override
-                                public void run() {
-                                    showHome();
-                                    LbDialog.info(MainActivity.this, accent(), "桌面没起来",
-                                            "桌面服务在 3 分钟内没有响应。\n可在「打开终端」里执行：\n"
-                                                    + "sh /root/start-desktop.sh\n查看具体报错。");
+                                public void onLine(final String line) {
+                                    main.post(new Runnable() {
+                                        @Override
+                                        public void run() {
+                                            MainActivity a = self.get();
+                                            if (a != null) {
+                                                a.appendLog(line);
+                                            }
+                                        }
+                                    });
                                 }
                             });
-                        }
-                    }, "linuxbox-diag").start();
-                } else if (RuntimeResult.STALE_GEOMETRY.equals(r.code)) {
-                    ui.post(new Runnable() {
-                        @Override
-                        public void run() {
-                            showHome();
-                            LbDialog.info(MainActivity.this, accent(), "旧桌面还在运行",
-                                    "系统没能关掉上一次的桌面进程，所以新的 "
-                                            + Config.lastGeometry() + " 分辨率没有应用。\n\n"
-                                            + "再点一次「进入桌面」通常就会重来一遍；\n"
-                                            + "还不行就长按「打开终端」执行：\n"
-                                            + "sh /root/start-desktop.sh " + Config.lastGeometry()
-                                            + " " + Config.dpiValue());
-                        }
-                    });
-                } else {
-                    appendLog("✗ 进入桌面失败：" + r.message);
-                    ui.post(new Runnable() {
-                        @Override
-                        public void run() {
-                            showHome();
-                            LbDialog.info(MainActivity.this, accent(), "进入桌面失败", r.message);
-                        }
-                    });
+                } catch (Exception ignored) {
                 }
+                main.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        MainActivity a = self.get();
+                        if (a == null) {
+                            return;
+                        }
+                        a.showHome();
+                        LbDialog.info(a, a.accent(), "桌面没起来",
+                                "桌面服务在 3 分钟内没有响应。\n可在「打开终端」里执行：\n"
+                                        + "sh /root/start-desktop.sh\n查看具体报错。");
+                    }
+                });
             }
-        }, "linuxbox-enter").start();
+        }, "linuxbox-diag").start();
     }
 
     /**
      * 1.34.0：保留这个入口给「切换系统 / 重新安装 / Blender 引导切系统」使用。
      * 语义与 1.33.7 一致（收桌面进程 + 三套系统的 proot 会话 + 清 runningFlavor），
      * 但实现统一收到 RuntimeManager.stopAll()，不再在首页维护一份重复的 kill 脚本。
+     *
+     * 1.35.0（RT-001）：stopAll 改为异步提交到运行时后台执行器，不再在主线程阻塞；
+     * 需要等停完再做下一步的调用方用带 after 的版本（after 在主线程回调）。
      */
     private void killDesktopProcesses() {
-        try {
-            RuntimeManager.get(this).stopAll(this, null);
-        } catch (Exception ignored) {
-        }
+        killDesktopProcesses(null);
+    }
+
+    private void killDesktopProcesses(final Runnable after) {
+        final Context app = getApplicationContext();
+        RuntimeManager.get(app).stopAll(app, afterStopListener(after));
+    }
+
+    /** 1.35.0（RT-001）：静态工厂，监听器只拿 after，不捕获 Activity */
+    private static RuntimeListener afterStopListener(final Runnable after) {
+        return new RuntimeListener() {
+            @Override
+            public void onFinished(RuntimeResult r) {
+                if (after != null) {
+                    after.run();
+                }
+            }
+        };
     }
 
     @Override
@@ -1070,9 +1114,24 @@ public class MainActivity extends Activity implements Installer.Callback {
         }
         busy = true;
         showSetup();
-        killDesktopProcesses();
-        installer = new Installer(this, this);
-        installer.start(f, force);
+        // 1.35.0（RT-001）：停止动作异步执行（原先在主线程同步等 8~12 秒），停完再开始安装；
+        // 回调里只通过弱引用取界面，不把 Activity 强引用留在后台操作里
+        killDesktopProcesses(afterStopInstall(new WeakReference<MainActivity>(this), f, force));
+    }
+
+    private static Runnable afterStopInstall(final WeakReference<MainActivity> self,
+                                             final OsFlavor f, final boolean force) {
+        return new Runnable() {
+            @Override
+            public void run() {
+                MainActivity a = self.get();
+                if (a == null) {
+                    return;
+                }
+                a.installer = new Installer(a, a);
+                a.installer.start(f, force);
+            }
+        };
     }
 
     @Override

@@ -36,6 +36,7 @@ import com.linuxbox.app.runtime.RuntimeManager;
 import com.linuxbox.app.runtime.RuntimeResult;
 
 import java.io.File;
+import java.lang.ref.WeakReference;
 
 /**
  * Ubuntu 桌面本体：全屏显示 XFCE，控件默认全部隐藏，看起来就是一台 Linux 平板。
@@ -1086,79 +1087,80 @@ public class DesktopActivity extends Activity implements VncClient.Listener {
         final RuntimeConfig cfg = RuntimeConfig.forScreen(this, 220);
         showRebuildCard(portrait ? "正在切换到竖屏" : "正在切换到横屏",
                 "按 " + pretty + " 重建桌面，约 1 分钟\n期间画面会短暂断开");
-        new Thread(new Runnable() {
+        // 1.34.0（RT-004）：转屏重建统一走 RuntimeManager.restart ——
+        // 先停旧 X / 清锁、再按新几何启动、最后等端口（与首页流程同一套实现）
+        // 1.35.0（RT-001）：restart 放到 RuntimeManager 的后台执行器串行执行，这里不自建线程；
+        // 回调已切回主线程，监听器用弱引用持有界面，避免重建期间 Activity 销毁后泄漏
+        if (client != null) {
+            client.stop();
+            client = null;
+        }
+        final WeakReference<DesktopActivity> self = new WeakReference<DesktopActivity>(this);
+        final Context app = getApplicationContext();
+        RuntimeManager.get(app).restart(app, cfg, rebuildListener(self, portrait, pretty));
+    }
+
+    /** 1.35.0（RT-001）：静态工厂创建监听器 —— 匿名类不捕获 DesktopActivity.this，只拿弱引用 */
+    private static RuntimeListener rebuildListener(final WeakReference<DesktopActivity> self,
+                                                    final boolean portrait, final String pretty) {
+        return new RuntimeListener() {
             @Override
-            public void run() {
-                // 1.34.0（RT-004）：转屏重建统一走 RuntimeManager.restart ——
-                // 先停旧 X / 清锁、再按新几何启动、最后等端口（与首页流程同一套实现）
-                if (client != null) {
-                    client.stop();
-                    client = null;
+            public void onTick(int seconds) {
+                DesktopActivity a = self.get();
+                if (a != null) {
+                    a.tickRebuildCard("重建中 " + seconds + "s · " + pretty);
                 }
-                boolean ready;
-                try {
-                    RuntimeResult rr = RuntimeManager.get(DesktopActivity.this).restart(DesktopActivity.this, cfg,
-                            new RuntimeListener() {
-                                @Override
-                                public void onTick(int seconds) {
-                                    final int s = seconds;
-                                    bg.post(new Runnable() {
-                                        @Override
-                                        public void run() {
-                                            tickRebuildCard("重建中 " + s + "s · " + pretty);
-                                        }
-                                    });
-                                }
-                            });
-                    ready = rr.ok;
-                } catch (Exception e) {
-                    ready = false;
-                }
-                final boolean ok = ready;
-                bg.post(new Runnable() {
-                    @Override
-                    public void run() {
-                        if (destroyed || isFinishing()) {
-                            return;
-                        }
-                        rebuilding = false;
-                        paintPhase = true;
-                        if (ok) {
-                            Config.setAppliedGeometry(Config.wantedGeometry(DesktopActivity.this));
-                            Config.savePrefs(DesktopActivity.this);
-                            sizeTipShown = false;
-                        }
-                        reconnectNow();
-                        if (ok) {
-                            // 1.24.0：端口通了≠桌面画好了。以前这里立刻收卡片，
-                            // 用户接下来 20–30 秒只能看到一整块死灰，以为转屏把系统搞坏了。
-                            // 现在卡片一直留在屏幕中央（带秒数），直到壁纸/顶栏/图标真的画出来。
-                            showRebuildCard(portrait ? "正在切换到竖屏" : "正在切换到横屏",
-                                    "按 " + pretty + " 已重建，正在铺开桌面");
-                            waitPainted(portrait ? "竖屏 " + pretty : "横屏 " + pretty, 90,
-                                    new Runnable() {
-                                        @Override
-                                        public void run() {
-                                            showTip((portrait ? "竖屏 " : "横屏 ") + pretty + " 已生效");
-                                        }
-                                    });
-                        } else {
-                            hideRebuildCard();
-                            showTip("重建超时，桌面可能还是旧尺寸");
-                        }
-                        // 重建期间又转了一次屏：按最新方向再来一遍
-                        if (Config.isPortraitNow() != portrait) {
-                            bg.postDelayed(new Runnable() {
-                                @Override
-                                public void run() {
-                                    rebuildForOrientation(Config.isPortraitNow());
-                                }
-                            }, 1500);
-                        }
-                    }
-                });
             }
-        }, "rebuild-desktop").start();
+
+            @Override
+            public void onFinished(RuntimeResult rr) {
+                DesktopActivity a = self.get();
+                if (a != null) {
+                    a.onRebuildFinished(rr.ok, portrait, pretty);
+                }
+            }
+        };
+    }
+
+    /** 1.35.0（RT-001）：转屏重建的结果（主线程回调；重建卡片收尾与重连画面都在这里） */
+    private void onRebuildFinished(final boolean ok, final boolean portrait, final String pretty) {
+        if (destroyed || isFinishing()) {
+            return;
+        }
+        rebuilding = false;
+        paintPhase = true;
+        if (ok) {
+            Config.setAppliedGeometry(Config.wantedGeometry(DesktopActivity.this));
+            Config.savePrefs(DesktopActivity.this);
+            sizeTipShown = false;
+        }
+        reconnectNow();
+        if (ok) {
+            // 1.24.0：端口通了≠桌面画好了。以前这里立刻收卡片，
+            // 用户接下来 20–30 秒只能看到一整块死灰，以为转屏把系统搞坏了。
+            // 现在卡片一直留在屏幕中央（带秒数），直到壁纸/顶栏/图标真的画出来。
+            showRebuildCard(portrait ? "正在切换到竖屏" : "正在切换到横屏",
+                    "按 " + pretty + " 已重建，正在铺开桌面");
+            waitPainted(portrait ? "竖屏 " + pretty : "横屏 " + pretty, 90,
+                    new Runnable() {
+                        @Override
+                        public void run() {
+                            showTip((portrait ? "竖屏 " : "横屏 ") + pretty + " 已生效");
+                        }
+                    });
+        } else {
+            hideRebuildCard();
+            showTip("重建超时，桌面可能还是旧尺寸");
+        }
+        // 重建期间又转了一次屏：按最新方向再来一遍
+        if (Config.isPortraitNow() != portrait) {
+            bg.postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    rebuildForOrientation(Config.isPortraitNow());
+                }
+            }, 1500);
+        }
     }
 
     /**

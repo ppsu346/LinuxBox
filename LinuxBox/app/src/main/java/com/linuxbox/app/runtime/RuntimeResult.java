@@ -4,7 +4,8 @@ package com.linuxbox.app.runtime;
  * 1.34.0：生命周期动作的结果。
  *
  * 带上明确的 code，调用方据此给出原本的界面提示（文案保持 1.33.7 不变）：
- *   OK_STARTED / OK_REUSED / TIMEOUT / STALE_GEOMETRY / STOPPED / EXCEPTION
+ *   OK_STARTED / OK_REUSED / TIMEOUT / STALE_GEOMETRY / STOPPED / EXCEPTION /
+ *   CANCELLED（1.35.0 / RT-001：被更新的操作取代，调用方应忽略这次结果）
  */
 public final class RuntimeResult {
 
@@ -14,6 +15,7 @@ public final class RuntimeResult {
     public static final String STALE_GEOMETRY = "STALE_GEOMETRY";
     public static final String STOPPED = "STOPPED";
     public static final String EXCEPTION = "EXCEPTION";
+    public static final String CANCELLED = "CANCELLED";
 
     public final boolean ok;
     public final String code;

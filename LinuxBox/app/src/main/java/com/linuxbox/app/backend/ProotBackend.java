@@ -12,6 +12,7 @@ import com.linuxbox.app.runtime.RuntimeLog;
 import java.io.File;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * 1.34.0（RT-002~006）：Proot 后端 —— 把 1.33.7 散在 MainActivity / DesktopActivity /
@@ -52,9 +53,12 @@ public final class ProotBackend implements RuntimeBackend {
     }
 
     @Override
-    public boolean waitPort(boolean want, int seconds, RuntimeListener l) {
+    public boolean waitPort(boolean want, int seconds, RuntimeListener l, AtomicBoolean cancel) {
         int n = seconds * 2;
         for (int i = 0; i < n; i++) {
+            if (cancel != null && cancel.get()) {
+                return false;
+            }
             if (portOpen() == want) {
                 return true;
             }
@@ -99,9 +103,12 @@ public final class ProotBackend implements RuntimeBackend {
     }
 
     @Override
-    public boolean waitReady(Context c, RuntimeConfig cfg, RuntimeListener l) {
+    public boolean waitReady(Context c, RuntimeConfig cfg, RuntimeListener l, AtomicBoolean cancel) {
         // 与 1.33.7 MainActivity 相同的等待节奏：每秒一次，每 5 秒报一次进度
         for (int i = 0; i < cfg.timeoutSeconds; i++) {
+            if (cancel != null && cancel.get()) {
+                return false;
+            }
             if (portOpen()) {
                 return true;
             }
