@@ -6,10 +6,12 @@ import android.os.Looper;
 
 import com.linuxbox.app.Config;
 import com.linuxbox.app.OsFlavor;
+import com.linuxbox.app.backend.LaunchProbe;
 import com.linuxbox.app.backend.ProotBackend;
 import com.linuxbox.app.backend.RuntimeBackend;
 import com.linuxbox.app.backend.StopProbe;
 
+import java.io.File;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.Locale;
@@ -48,6 +50,15 @@ import java.util.concurrent.atomic.AtomicReference;
  *     否则置 ERROR、保留 Config.runningFlavor()、写 files/linux/logs/stop-diagnostics.txt。
  *   - recover() 与 ERROR 状态下的 start() 都会先重新检查实际进程并彻底清理，
  *     确认干净后才继续，避免残留 proot / VNC 与新会话冲突。
+ *
+ * 1.35.0 / RT-003（分阶段超时与用户取消）：
+ *   - 启动分三段独立计时：launch（proot 会话拉起）→ vnc（5901 可连）→ desktop（XFCE/Dock/顶栏加载），
+ *     每段超时写 files/linux/logs/start-diagnostics.txt（含阶段、阈值、进程现场与容器日志尾），
+ *     并清理已拉起的子进程，避免残留抢占 :1 / 5901。
+ *   - cancelCurrent() 支持用户主动取消启动/重建/恢复；清理已创建子进程后才置 STOPPED 并回 USER_CANCELLED；
+ *     清理不干净则走 RT-002 的 ERROR + 诊断路径。
+ *   - 旧操作（op.id != GEN）绝不写全局状态；新操作到来时旧操作在当前 lb-runtime 线程上先清理完
+ *     子进程，才轮到新操作 launch，杜绝「旧任务在新任务之后改状态或误杀新会话」。
  *
  * 1.34.0 只有 ProotBackend；VM Backend 后续按设备能力接入。
  */
@@ -175,6 +186,32 @@ public final class RuntimeManager {
     }
 
     /**
+     * 1.35.0（RT-003）：用户主动取消正在执行的启动 / 转屏重建 / 恢复任务。
+     *
+     * 立即返回（不阻塞 UI），只标记取消；子进程清理在 lb-runtime 上串行完成，
+     * 通过原 listener.onFinished 回调 USER_CANCELLED（清理失败则 STOP_FAILED / ERROR）。
+     * 不接受取消 stop / stopAll，避免留下半停状态。
+     *
+     * @return true = 确有正在执行/排队的可取消启动任务被标记取消
+     */
+    public boolean cancelCurrent(Context c) {
+        synchronized (LOCK) {
+            Op cur = CURRENT.get();
+            if (cur == null || cur.done || cur.cancelled.get()) {
+                return false;
+            }
+            if (!"start".equals(cur.kind) && !"restart".equals(cur.kind) && !"recover".equals(cur.kind)) {
+                return false;
+            }
+            cur.userCancelled.set(true);
+            cur.cancelled.set(true);
+            RuntimeLog.write(c == null ? null : c.getApplicationContext(), cur.sid, "runtime",
+                    "user cancel requested op#" + cur.id + " (" + cur.kind + ") stage=" + cur.stage);
+            return true;
+        }
+    }
+
+    /**
      * 提交一个生命周期操作。
      *
      * - 相同目标（flavor/geometry/dpi）的 start 正在排队或执行 → 合并（只加监听器，不再起一份）
@@ -224,8 +261,12 @@ public final class RuntimeManager {
         final RuntimeConfig cfg;    // stop* 为 null
         final boolean allSessions;
         final AtomicBoolean cancelled = new AtomicBoolean(false);
+        /** RT-003：区分「用户主动取消」与「被更新的操作取代」 */
+        final AtomicBoolean userCancelled = new AtomicBoolean(false);
         final CopyOnWriteArrayList<RuntimeListener> listeners = new CopyOnWriteArrayList<RuntimeListener>();
         volatile String sid = "";
+        /** RT-003：当前所处阶段（prepare / launch / vnc / desktop / stop-old ...） */
+        volatile String stage = "";
         volatile boolean done = false;
         volatile RuntimeResult result;
 
@@ -296,7 +337,9 @@ public final class RuntimeManager {
         long t0 = System.currentTimeMillis();
         op.sid = RuntimeLog.newSessionId();
         if (op.cancelled.get() || op.id != GEN.get()) {
-            finish(c, op, t0, cancelledResult(c, op, t0));
+            // 排队期间用户就点了取消：仍走清理并回 USER_CANCELLED，不让界面卡在"启动中"
+            finish(c, op, t0, op.userCancelled.get() && isCurrent(op)
+                    ? userCancel(c, op, t0) : cancelledResult(c, op, t0));
             return;
         }
         sessionId = op.sid;
@@ -340,7 +383,7 @@ public final class RuntimeManager {
             MAIN.postDelayed(new Runnable() {
                 @Override
                 public void run() {
-                    if (state == RuntimeState.RUNNING && snapSid.equals(sessionId)) {
+                    if (op.id == GEN.get() && state == RuntimeState.RUNNING && snapSid.equals(sessionId)) {
                         EXEC.execute(new Runnable() {
                             @Override
                             public void run() {
@@ -383,7 +426,7 @@ public final class RuntimeManager {
 
         try {
             if (isCancelled(op)) {
-                return cancelledResult(c, op, t0);
+                return handleCancel(c, op, t0);
             }
             // 1.35.0（RT-002）：上次停止失败留下 ERROR 时，启动前重新检查并清理实际残留，
             // 不能只看 5901 端口就复用旧桌面，也不能带着残留进程直接 launch
@@ -394,14 +437,14 @@ public final class RuntimeManager {
                     setState(c, op, RuntimeState.RECOVERING, "recover-before-start", "启动前清理上次停止残留");
                     for (int round = 1; round <= 3; round++) {
                         if (isCancelled(op)) {
-                            return cancelledResult(c, op, t0);
+                            return handleCancel(c, op, t0);
                         }
                         BACKEND.stopProcesses(c, false);
                         BACKEND.killOrphans(c);
                         BACKEND.killStaleDesktopSessions(c);
                         BACKEND.waitPort(false, 2, null, op.cancelled);
                         if (isCancelled(op)) {
-                            return cancelledResult(c, op, t0);
+                            return handleCancel(c, op, t0);
                         }
                         StopProbe p = BACKEND.probeStopState(c, false);
                         log(c, op, "start cleanup round#" + round + " " + p.toText());
@@ -437,7 +480,7 @@ public final class RuntimeManager {
             // 1.34.0（P2 / IN-005）：启动前轻量修复 —— 只清「确认无包管理进程」时的 pacman 残留锁 / .part
             com.linuxbox.app.installer.SystemIntegrity.repairOnRuntimeStart(c, OsFlavor.byId(cfg.flavorId), op.sid);
             if (isCancelled(op)) {
-                return cancelledResult(c, op, t0);
+                return handleCancel(c, op, t0);
             }
 
             String want = cfg.wantedGeometry();
@@ -458,7 +501,7 @@ public final class RuntimeManager {
                     // 1.15.2：转屏/改分辨率后旧 X 有时退得慢，一轮 12 秒不够，最多收两轮再清锁
                     for (int round = 0; round < 2 && BACKEND.portOpen(); round++) {
                         if (isCancelled(op)) {
-                            return cancelledResult(c, op, t0);
+                            return handleCancel(c, op, t0);
                         }
                         BACKEND.stopProcesses(c, false);
                         if (BACKEND.waitPort(false, 12, null, op.cancelled)) {
@@ -466,14 +509,14 @@ public final class RuntimeManager {
                         }
                     }
                     if (isCancelled(op)) {
-                        return cancelledResult(c, op, t0);
+                        return handleCancel(c, op, t0);
                     }
                     BACKEND.clearLocks(c);
                 }
             }
 
             if (isCancelled(op)) {
-                return cancelledResult(c, op, t0);
+                return handleCancel(c, op, t0);
             }
 
             boolean staleGeom = !forceFresh && geomChanged && BACKEND.portOpen();
@@ -486,29 +529,44 @@ public final class RuntimeManager {
                 // X 锁只在端口已关闭时清：此时锁一定属于死掉的旧 X
                 BACKEND.clearLocks(c);
                 if (isCancelled(op)) {
-                    return cancelledResult(c, op, t0);
+                    return handleCancel(c, op, t0);
                 }
                 emit(c, op, "runtime", "启动桌面服务…");
                 BACKEND.launch(c, cfg, op.sid, lsn);
-                boolean ready = BACKEND.waitReady(c, cfg, lsn, op.cancelled);
-                if (!ready && isCancelled(op)) {
-                    // 被新操作取代：把刚拉起的子进程收干净（RT-001：取消不留残留 VNC）
-                    cleanupCancelledLaunch(c);
-                    return cancelledResult(c, op, t0);
+                op.stage = "launch";
+                if (!waitLaunch(c, op, cfg.launchTimeoutSeconds)) {
+                    if (isCancelled(op)) {
+                        return handleCancel(c, op, t0);
+                    }
+                    LaunchProbe p = BACKEND.probeLaunchState(c);
+                    return startTimeout(c, op, t0, "launch", RuntimeResult.TIMEOUT_LAUNCH,
+                            "proot 桌面会话在 " + cfg.launchTimeoutSeconds + " 秒内未拉起（" + p.toText() + "）", p);
                 }
-                if (!ready) {
-                    emit(c, op, "runtime", "✗ 桌面服务未就绪（端口 " + Config.VNC_PORT + " 无响应）");
-                    setState(c, op, RuntimeState.FAILED, "wait-port",
-                            "端口 " + Config.VNC_PORT + " 在 " + cfg.timeoutSeconds + " 秒内无响应");
-                    log(c, op, "start timeout after " + elapsed(t0) + "ms");
-                    return RuntimeResult.fail(RuntimeResult.TIMEOUT,
-                            "wait-port", "桌面服务在 " + cfg.timeoutSeconds + " 秒内没有响应",
-                            op.sid, elapsed(t0));
+                op.stage = "vnc";
+                if (!waitVnc(c, op, cfg.vncTimeoutSeconds)) {
+                    if (isCancelled(op)) {
+                        return handleCancel(c, op, t0);
+                    }
+                    LaunchProbe p = BACKEND.probeLaunchState(c);
+                    return startTimeout(c, op, t0, "vnc", RuntimeResult.TIMEOUT_VNC,
+                            "VNC 端口 " + Config.VNC_PORT + " 在 " + cfg.vncTimeoutSeconds
+                                    + " 秒内无响应（" + p.toText() + "）", p);
+                }
+                op.stage = "desktop";
+                if (!waitDesktop(c, op, cfg.desktopTimeoutSeconds)) {
+                    if (isCancelled(op)) {
+                        return handleCancel(c, op, t0);
+                    }
+                    LaunchProbe p = BACKEND.probeLaunchState(c);
+                    String miss = p.missing();
+                    return startTimeout(c, op, t0, "desktop", RuntimeResult.TIMEOUT_DESKTOP,
+                            "桌面组件在 " + cfg.desktopTimeoutSeconds + " 秒内未加载完成"
+                                    + (miss.isEmpty() ? "" : "：" + miss), p);
                 }
                 if (isCancelled(op)) {
-                    cleanupCancelledLaunch(c);
-                    return cancelledResult(c, op, t0);
+                    return handleCancel(c, op, t0);
                 }
+                op.stage = "ready";
                 emit(c, op, "runtime", "✓ 桌面已就绪");
                 Config.setRunningFlavor(cfg.flavorId);
                 Config.setAppliedGeometry(want);
@@ -569,12 +627,12 @@ public final class RuntimeManager {
         log(c, op, "restart " + cfg + " op#" + op.id);
         try {
             if (isCancelled(op)) {
-                return cancelledResult(c, op, t0);
+                return handleCancel(c, op, t0);
             }
             setState(c, op, RuntimeState.STOPPING, "stop-old", "收掉旧桌面会话");
             for (int round = 0; round < 2 && BACKEND.portOpen(); round++) {
                 if (isCancelled(op)) {
-                    return cancelledResult(c, op, t0);
+                    return handleCancel(c, op, t0);
                 }
                 BACKEND.stopProcesses(c, false);
                 if (BACKEND.waitPort(false, 12, null, op.cancelled)) {
@@ -582,7 +640,7 @@ public final class RuntimeManager {
                 }
             }
             if (isCancelled(op)) {
-                return cancelledResult(c, op, t0);
+                return handleCancel(c, op, t0);
             }
             BACKEND.clearLocks(c);
             if (BACKEND.portOpen()) {
@@ -597,24 +655,43 @@ public final class RuntimeManager {
             BACKEND.killOrphans(c);
             BACKEND.killStaleDesktopSessions(c);
             if (isCancelled(op)) {
-                return cancelledResult(c, op, t0);
+                return handleCancel(c, op, t0);
             }
             BACKEND.launch(c, cfg, op.sid, lsn);
-            boolean ready = BACKEND.waitReady(c, cfg, lsn, op.cancelled);
-            if (!ready && isCancelled(op)) {
-                cleanupCancelledLaunch(c);
-                return cancelledResult(c, op, t0);
+            op.stage = "launch";
+            if (!waitLaunch(c, op, cfg.launchTimeoutSeconds)) {
+                if (isCancelled(op)) {
+                    return handleCancel(c, op, t0);
+                }
+                LaunchProbe p = BACKEND.probeLaunchState(c);
+                return startTimeout(c, op, t0, "launch", RuntimeResult.TIMEOUT_LAUNCH,
+                        "proot 桌面会话在 " + cfg.launchTimeoutSeconds + " 秒内未拉起（" + p.toText() + "）", p);
             }
-            if (!ready) {
-                setState(c, op, RuntimeState.FAILED, "wait-port", "桌面服务未就绪");
-                return RuntimeResult.fail(RuntimeResult.TIMEOUT,
-                        "wait-port", "桌面服务在 " + cfg.timeoutSeconds + " 秒内没有响应",
-                        op.sid, elapsed(t0));
+            op.stage = "vnc";
+            if (!waitVnc(c, op, cfg.vncTimeoutSeconds)) {
+                if (isCancelled(op)) {
+                    return handleCancel(c, op, t0);
+                }
+                LaunchProbe p = BACKEND.probeLaunchState(c);
+                return startTimeout(c, op, t0, "vnc", RuntimeResult.TIMEOUT_VNC,
+                        "VNC 端口 " + Config.VNC_PORT + " 在 " + cfg.vncTimeoutSeconds
+                                + " 秒内无响应（" + p.toText() + "）", p);
+            }
+            op.stage = "desktop";
+            if (!waitDesktop(c, op, cfg.desktopTimeoutSeconds)) {
+                if (isCancelled(op)) {
+                    return handleCancel(c, op, t0);
+                }
+                LaunchProbe p = BACKEND.probeLaunchState(c);
+                String miss = p.missing();
+                return startTimeout(c, op, t0, "desktop", RuntimeResult.TIMEOUT_DESKTOP,
+                        "桌面组件在 " + cfg.desktopTimeoutSeconds + " 秒内未加载完成"
+                                + (miss.isEmpty() ? "" : "：" + miss), p);
             }
             if (isCancelled(op)) {
-                cleanupCancelledLaunch(c);
-                return cancelledResult(c, op, t0);
+                return handleCancel(c, op, t0);
             }
+            op.stage = "ready";
             Config.setRunningFlavor(cfg.flavorId);
             Config.setAppliedGeometry(cfg.wantedGeometry());
             Config.savePrefs(c);
@@ -744,6 +821,146 @@ public final class RuntimeManager {
         return stopFailure(c, op, t0, false, before, flavorBefore, "恢复前检查失败");
     }
 
+    // ---------------------------------------------------------------- 内部：RT-003 分阶段等待
+
+    private static void sleep1s() {
+        try {
+            Thread.sleep(1000);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /** 阶段 1：确认 proot 桌面会话进程已拉起（不是只等 launch() 调用返回） */
+    private boolean waitLaunch(Context c, Op op, int seconds) {
+        int limit = Math.max(1, seconds);
+        log(c, op, "stage launch timeout=" + limit + "s");
+        for (int i = 0; i < limit; i++) {
+            if (isCancelled(op)) {
+                return false;
+            }
+            if (BACKEND.portOpen()) {
+                return true;
+            }
+            LaunchProbe p = BACKEND.probeLaunchState(c);
+            if (p.launched()) {
+                log(c, op, "launch detected at " + (i + 1) + "s " + p.toText());
+                return true;
+            }
+            RuntimeListener l = op.fanout;
+            if (l != null) {
+                if (i % 5 == 0) {
+                    l.onProgress(6 + Math.min(12, i / 2), "拉起桌面会话 " + (i + 1) + "s/" + limit + "s");
+                }
+                l.onTick(i);
+            }
+            sleep1s();
+        }
+        return false;
+    }
+
+    /** 阶段 2：等待 VNC 5901 端口可连 */
+    private boolean waitVnc(Context c, Op op, int seconds) {
+        int limit = Math.max(1, seconds);
+        log(c, op, "stage vnc timeout=" + limit + "s");
+        for (int i = 0; i < limit; i++) {
+            if (isCancelled(op)) {
+                return false;
+            }
+            if (BACKEND.portOpen()) {
+                return true;
+            }
+            RuntimeListener l = op.fanout;
+            if (l != null) {
+                if (i % 5 == 0) {
+                    l.onProgress(18 + Math.min(62, i * 62 / limit),
+                            "等待 VNC 就绪 " + (i + 1) + "s/" + limit + "s");
+                }
+                l.onTick(i);
+            }
+            sleep1s();
+        }
+        return BACKEND.portOpen();
+    }
+
+    /** 阶段 3：端口通后等待 XFCE / Dock / 顶栏组件加载完成 */
+    private boolean waitDesktop(Context c, Op op, int seconds) {
+        int limit = Math.max(1, seconds);
+        log(c, op, "stage desktop timeout=" + limit + "s");
+        for (int i = 0; i < limit; i++) {
+            if (isCancelled(op)) {
+                return false;
+            }
+            if (!BACKEND.portOpen()) {
+                log(c, op, "desktop stage: VNC port closed at " + (i + 1) + "s");
+                return false;
+            }
+            LaunchProbe p = BACKEND.probeLaunchState(c);
+            if (p.desktopReady()) {
+                log(c, op, "desktop ready at " + (i + 1) + "s " + p.toText());
+                return true;
+            }
+            RuntimeListener l = op.fanout;
+            if (l != null) {
+                if (i % 5 == 0) {
+                    l.onProgress(80 + Math.min(16, i * 16 / limit),
+                            "桌面加载中 " + (i + 1) + "s/" + limit + "s");
+                }
+                l.onTick(i);
+            }
+            sleep1s();
+        }
+        return false;
+    }
+
+    /** RT-003：阶段超时 —— 诊断落盘 + FAILED + 清理子进程（不干净则升级为 ERROR） */
+    private RuntimeResult startTimeout(Context c, Op op, long t0, String stage, String code,
+                                       String reason, LaunchProbe probe) {
+        writeStartDiagnostics(c, op, t0, code, stage, reason, probe);
+        if (!isCurrent(op)) {
+            return cancelledResult(c, op, t0);
+        }
+        emit(c, op, "runtime", "✗ " + reason + "（诊断已保存至 start-diagnostics.txt）");
+        setState(c, op, RuntimeState.FAILED, stage, reason);
+        log(c, op, code + " stage=" + stage + " after " + elapsed(t0) + "ms");
+        StopProbe after = cleanupCancelledLaunch(c);
+        if (!after.clean()) {
+            return stopFailure(c, op, t0, false, after, Config.runningFlavor(),
+                    code + " 后的残留清理未完成");
+        }
+        return RuntimeResult.fail(code, stage, reason, op.sid, elapsed(t0));
+    }
+
+    /** RT-003：区分「用户主动取消」与「被新操作取代」 */
+    private RuntimeResult handleCancel(Context c, Op op, long t0) {
+        if (op.userCancelled.get() && isCurrent(op)) {
+            return userCancel(c, op, t0);
+        }
+        cleanupCancelledLaunch(c);
+        return cancelledResult(c, op, t0);
+    }
+
+    /** RT-003：用户取消 —— 清理已创建的子进程并复检干净后才置 STOPPED */
+    private RuntimeResult userCancel(Context c, Op op, long t0) {
+        emit(c, op, "runtime", "正在取消启动，清理已创建的子进程…");
+        StopProbe probe = cleanupCancelledLaunch(c);
+        if (probe != null && probe.clean()) {
+            BACKEND.clearLocks(c);
+            Config.setRunningFlavor("");
+            Config.savePrefs(c);
+            setState(c, op, RuntimeState.STOPPED, "cancelled", "已取消启动并清理桌面进程");
+            writeStartDiagnostics(c, op, t0, RuntimeResult.USER_CANCELLED, op.stage,
+                    "用户取消，已清理子进程", null);
+            emit(c, op, "runtime", "✓ 已取消启动，端口 5901 已释放且无残留进程");
+            return new RuntimeResult(false, RuntimeResult.USER_CANCELLED, RuntimeState.STOPPED,
+                    "cancelled", "已取消启动并清理桌面进程", op.sid, elapsed(t0));
+        }
+        writeStartDiagnostics(c, op, t0, RuntimeResult.USER_CANCELLED, op.stage,
+                "用户取消，但残留清理失败", null);
+        return stopFailure(c, op, t0, false, probe, Config.runningFlavor(),
+                "取消启动后仍有残留进程");
+    }
+
     // ---------------------------------------------------------------- 内部：状态 / 日志 / 辅助
 
     private static boolean isCancelled(Op op) {
@@ -754,15 +971,75 @@ public final class RuntimeManager {
         return op.id == GEN.get();
     }
 
-    /** 取消启动时清掉已拉起的子进程，避免残留 VNC / 桌面组件（RT-001） */
-    private static void cleanupCancelledLaunch(Context c) {
+    /**
+     * RT-001 / RT-003：取消或超时后清掉已拉起的子进程，并用 StopProbe 复检。
+     * 在 lb-runtime 单线程上先于后续新操作执行完毕，不会误杀新会话。
+     */
+    private static StopProbe cleanupCancelledLaunch(Context c) {
+        StopProbe p = null;
         try {
-            if (BACKEND.portOpen()) {
+            for (int round = 1; round <= 3; round++) {
                 BACKEND.stopProcesses(c, false);
-                BACKEND.waitPort(false, 5, null, null);
+                BACKEND.killOrphans(c);
+                BACKEND.killStaleDesktopSessions(c);
+                BACKEND.waitPort(false, round == 3 ? 1 : 2, null, null);
+                p = BACKEND.probeStopState(c, false);
+                RuntimeLog.write(c, null, "cancel", "cleanup round#" + round + " " + p.toText());
+                if (p.clean()) {
+                    return p;
+                }
+            }
+        } catch (Exception e) {
+            RuntimeLog.write(c, null, "cancel", "cleanup exception: " + e.getMessage());
+        }
+        return p == null
+                ? new StopProbe(false, BACKEND.portOpen(), -1, -1, false, "probe unavailable")
+                : p;
+    }
+
+    /** 1.35.0（RT-003）：启动阶段超时 / 用户取消诊断落盘（含配置、阈值、进程现场与容器日志尾） */
+    private static void writeStartDiagnostics(Context c, Op op, long t0, String code,
+                                              String stage, String reason, LaunchProbe probe) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("time=").append(new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(new Date()))
+                .append(" session=").append(op.sid)
+                .append(" op#").append(op.id).append(" (").append(op.kind).append(")\n");
+        sb.append("result=").append(code).append(" stage=").append(stage)
+                .append(" reason=").append(reason).append('\n');
+        if (op.cfg != null) {
+            sb.append("config=").append(op.cfg).append('\n');
+        }
+        sb.append("elapsedMs=").append(elapsed(t0))
+                .append(" port5901=").append(BACKEND.portOpen() ? "OPEN" : "CLOSED")
+                .append(" runningFlavor=")
+                .append(Config.runningFlavor().isEmpty() ? "-" : Config.runningFlavor()).append('\n');
+        sb.append("launchProbe=").append(probe == null ? "n/a" : probe.toText()).append('\n');
+        if (probe != null && !probe.details.isEmpty()) {
+            sb.append("processes:\n").append(probe.details).append('\n');
+        }
+        try {
+            OsFlavor f = op.cfg == null ? null : OsFlavor.byId(op.cfg.flavorId);
+            File rootfs = Config.rootfsDir(c, f == null ? Config.flavor() : f);
+            String[] logs = {"tmp/vnc.log", "tmp/xstart.log", "tmp/xfwm4.log", "tmp/xfce4-panel.log"};
+            for (String log : logs) {
+                String tail = com.linuxbox.app.diagnostics.LogCenter.tail(new File(rootfs, log), 12);
+                if (!tail.isEmpty()) {
+                    sb.append("--- ").append(log).append(" ---\n").append(tail);
+                }
             }
         } catch (Exception ignored) {
         }
+        String appTail = com.linuxbox.app.diagnostics.LogCenter.tail(
+                new File(RuntimeLog.logsDir(c), "desktop.log"), 20);
+        if (!appTail.isEmpty()) {
+            sb.append("--- desktop.log ---\n").append(appTail);
+        }
+        String text = sb.toString();
+        if (isCurrent(op)) {
+            RuntimeLog.writeReport(c, "start-diagnostics.txt", text);
+        }
+        RuntimeLog.write(c, op.sid, "start-diag", (isCurrent(op) ? "" : "stale ") + code
+                + " stage=" + stage + " " + reason + " " + elapsed(t0) + "ms");
     }
 
     private RuntimeResult cancelledResult(Context c, Op op, long t0) {

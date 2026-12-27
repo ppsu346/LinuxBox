@@ -49,6 +49,9 @@ public class MainActivity extends Activity implements Installer.Callback {
 
     private int page = PAGE_HOME;
     private boolean busy = false;
+    /** 1.35.0（RT-003）：当前进度页是「进入桌面」而非安装，允许取消并清理子进程 */
+    private boolean startInProgress = false;
+    private Button cancelStartBtn;
     private boolean softwareTask = false;
     /** 1.13.0：这次装桌面是「精简版升级为完整版」，装完留在首页不再自动跳进桌面 */
     private boolean desktopUpgrade = false;
@@ -724,11 +727,32 @@ public class MainActivity extends Activity implements Installer.Callback {
         });
         col.addView(logToggle);
 
+        // 1.35.0（RT-003）：启动桌面时提供明确的用户取消入口（安装流程不显示）
+        if (startInProgress) {
+            cancelStartBtn = Ui.pill(this, "取消启动", false, accent(), new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    cancelStart();
+                }
+            });
+            LinearLayout.LayoutParams cbp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            cbp.bottomMargin = Ui.dp(this, 8);
+            cancelStartBtn.setLayoutParams(cbp);
+            col.addView(cancelStartBtn);
+        } else {
+            cancelStartBtn = null;
+        }
+
         Button back = Ui.pill(this, "返回", false, accent(), new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 if (busy) {
-                    toast("安装进行中，请稍候");
+                    if (startInProgress) {
+                        cancelStart();
+                    } else {
+                        toast("安装进行中，请稍候");
+                    }
                     return;
                 }
                 showHome();
@@ -744,13 +768,36 @@ public class MainActivity extends Activity implements Installer.Callback {
     public boolean onKeyDown(int keyCode, KeyEvent event) {
         if (keyCode == KeyEvent.KEYCODE_BACK && page == PAGE_SETUP) {
             if (busy) {
-                toast("安装进行中，请稍候");
+                if (startInProgress) {
+                    cancelStart();
+                } else {
+                    toast("安装进行中，请稍候");
+                }
             } else {
                 showHome();
             }
             return true;
         }
         return super.onKeyDown(keyCode, event);
+    }
+
+    /** 1.35.0（RT-003）：用户取消启动 —— 由 RuntimeManager 清理子进程后回调 USER_CANCELLED */
+    private void cancelStart() {
+        if (!busy || !startInProgress) {
+            return;
+        }
+        final Context app = getApplicationContext();
+        boolean sent = RuntimeManager.get(app).cancelCurrent(app);
+        if (sent) {
+            appendLog("正在取消启动，清理已创建的子进程…");
+            progress(Math.max(bar == null ? 0 : bar.getProgress(), 10), "正在取消启动…");
+            if (cancelStartBtn != null) {
+                cancelStartBtn.setEnabled(false);
+                cancelStartBtn.setText("正在取消…");
+            }
+        } else {
+            toast("启动已接近完成，请稍候");
+        }
     }
 
     // ---------------------------------------------------------------- 进入桌面
@@ -775,6 +822,7 @@ public class MainActivity extends Activity implements Installer.Callback {
             return;
         }
         busy = true;
+        startInProgress = true;
         showSetup();
         appendLog("");
         appendLog("=== 进入 " + Config.distroName() + " 桌面（" + Config.geometryForScreen(this) + " / "
@@ -827,14 +875,21 @@ public class MainActivity extends Activity implements Installer.Callback {
         };
     }
 
-    /** 1.35.0（RT-001）：进入桌面的结果（主线程回调；RuntimeManager 已保证线程） */
+    /** 1.35.0（RT-003）：进入桌面的结果（主线程回调；RuntimeManager 已保证线程） */
     private void onEnterDesktopResult(final RuntimeResult r) {
+        startInProgress = false;
         if (RuntimeResult.CANCELLED.equals(r.code)) {
             // 被新的操作取代（切换系统 / 停止 / 重新启动）：界面交给新操作，不弹错误
             busy = false;
             if (page == PAGE_SETUP) {
                 showHome();
             }
+            return;
+        }
+        if (RuntimeResult.USER_CANCELLED.equals(r.code)) {
+            busy = false;
+            showHome();
+            toast("已取消启动，桌面进程已清理");
             return;
         }
         if (r.ok) {
@@ -846,9 +901,17 @@ public class MainActivity extends Activity implements Installer.Callback {
             return;
         }
         busy = false;
-        if (RuntimeResult.TIMEOUT.equals(r.code)) {
-            // 失败时保留 1.33.7 的排查输出：把容器里的 VNC 日志尾巴打到界面上
-            startTimeoutDiagnostics(new WeakReference<MainActivity>(this), getApplicationContext());
+        if (RuntimeResult.STOP_FAILED.equals(r.code) && r.state != null && r.state.isError()) {
+            // RT-003：取消/超时后的残留清理失败，走 RT-002 的恢复入口
+            onStopFailed(r);
+            return;
+        }
+        if (RuntimeResult.TIMEOUT.equals(r.code)
+                || RuntimeResult.TIMEOUT_LAUNCH.equals(r.code)
+                || RuntimeResult.TIMEOUT_VNC.equals(r.code)
+                || RuntimeResult.TIMEOUT_DESKTOP.equals(r.code)) {
+            // 超时诊断：阶段、阈值、进程现场与容器日志尾已写 start-diagnostics.txt
+            startTimeoutDiagnostics(new WeakReference<MainActivity>(this), getApplicationContext(), r);
         } else if (RuntimeResult.STALE_GEOMETRY.equals(r.code)) {
             showHome();
             LbDialog.info(this, accent(), "旧桌面还在运行",
@@ -865,8 +928,9 @@ public class MainActivity extends Activity implements Installer.Callback {
         }
     }
 
-    /** 1.35.0（RT-001）：超时诊断（截 VNC 日志尾巴）在静态方法里起线程，不持有 Activity */
-    private static void startTimeoutDiagnostics(final WeakReference<MainActivity> self, final Context app) {
+    /** 1.35.0（RT-003）：超时诊断（截 VNC 日志尾巴 + 阶段失败原因）在静态方法里起线程，不持有 Activity */
+    private static void startTimeoutDiagnostics(final WeakReference<MainActivity> self,
+                                                final Context app, final RuntimeResult r) {
         new Thread(new Runnable() {
             @Override
             public void run() {
@@ -899,7 +963,9 @@ public class MainActivity extends Activity implements Installer.Callback {
                         }
                         a.showHome();
                         LbDialog.info(a, a.accent(), "桌面没起来",
-                                "桌面服务在 3 分钟内没有响应。\n可在「打开终端」里执行：\n"
+                                (r == null ? "桌面服务在规定时间内没有响应。" : r.message)
+                                        + "\n\n诊断已保存到 files/linux/logs/start-diagnostics.txt。\n"
+                                        + "可在「打开终端」里执行：\n"
                                         + "sh /root/start-desktop.sh\n查看具体报错。");
                     }
                 });
@@ -949,6 +1015,7 @@ public class MainActivity extends Activity implements Installer.Callback {
     /** 1.35.0（RT-002）：停止失败（ERROR）不按「已停止」继续切换 / 安装，提供恢复入口 */
     private void onStopFailed(final RuntimeResult r) {
         busy = false;
+        startInProgress = false;
         showHome();
         final WeakReference<MainActivity> self = new WeakReference<MainActivity>(this);
         LbDialog.confirm(this, accent(), "停止未完成",

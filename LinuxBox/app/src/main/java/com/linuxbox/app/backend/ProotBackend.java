@@ -39,6 +39,9 @@ public final class ProotBackend implements RuntimeBackend {
     /** 命令行特征：桌面 Python 组件 / 桌面 proot 会话 / VNC 包装 */
     private static final Pattern DESKTOP_ARGS = Pattern.compile(
             "menubar[.]py|dock[.]py|linuxbox-clipd[.]py|audiod[.]py|start-desktop[.]sh|vncserver");
+    /** RT-003：启动阶段桌面 Python 组件匹配 */
+    private static final Pattern DOCK_PY = Pattern.compile("dock[.]py");
+    private static final Pattern MENUBAR_PY = Pattern.compile("menubar[.]py");
 
     @Override
     public String id() {
@@ -212,6 +215,76 @@ public final class ProotBackend implements RuntimeBackend {
             }
         }
         return new StopProbe(psOk, port, desktop, allSessions ? proot : -1, allSessions,
+                details.toString());
+    }
+
+    @Override
+    public LaunchProbe probeLaunchState(Context c) {
+        String ps = readPsWithPid(c);
+        boolean psOk = ps.length() > 0;
+        boolean session = false;
+        int x = 0, wm = 0, desk = 0, dock = 0, menubar = 0, panel = 0;
+        StringBuilder details = new StringBuilder();
+        if (psOk) {
+            for (String ln : ps.split("\n")) {
+                String t = ln.trim();
+                if (t.isEmpty() || t.startsWith("NAME") || t.startsWith("[")
+                        || t.contains("ps -A -o PID,NAME,ARGS")) {
+                    continue;
+                }
+                int sp = t.indexOf(' ');
+                if (sp < 0) {
+                    continue;
+                }
+                String pid = t.substring(0, sp);
+                String rest = t.substring(sp + 1).trim();
+                int sp2 = rest.indexOf(' ');
+                String name = sp2 < 0 ? rest : rest.substring(0, sp2);
+                String args = sp2 < 0 ? "" : rest.substring(sp2 + 1).trim();
+                boolean hit = false;
+                if (args.contains("start-desktop.sh")) {
+                    session = true;
+                    hit = true;
+                }
+                if ("Xtigervnc".equals(name) || "Xvnc".equals(name)) {
+                    x++;
+                    hit = true;
+                } else if ("xfwm4".equals(name)) {
+                    wm++;
+                    hit = true;
+                } else if ("xfdesktop".equals(name)) {
+                    desk++;
+                    hit = true;
+                } else if ("xfce4-panel".equals(name)) {
+                    panel++;
+                    hit = true;
+                } else if ("python3".equals(name)
+                        && (ProotBackend.DOCK_PY.matcher(args).find()
+                        || ProotBackend.MENUBAR_PY.matcher(args).find())) {
+                    if (ProotBackend.DOCK_PY.matcher(args).find()) {
+                        dock++;
+                    }
+                    if (ProotBackend.MENUBAR_PY.matcher(args).find()) {
+                        menubar++;
+                    }
+                    hit = true;
+                }
+                if (hit) {
+                    String one = (pid + " " + name + " " + args).trim();
+                    if (one.length() > 140) {
+                        one = one.substring(0, 140);
+                    }
+                    if (details.length() > 0) {
+                        details.append('\n');
+                    }
+                    details.append(one);
+                    if (details.length() > 1200) {
+                        break;
+                    }
+                }
+            }
+        }
+        return new LaunchProbe(psOk, session, x, wm, desk, dock, menubar, panel,
                 details.toString());
     }
 

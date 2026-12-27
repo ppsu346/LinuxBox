@@ -60,6 +60,11 @@ public interface RuntimeBackend {
      */
     StopProbe probeStopState(Context c, boolean allSessions);
 
+    /**
+     * 1.35.0（RT-003）：检查启动三阶段的进程就绪情况（会话 / X+VNC / XFCE+Dock）。
+     */
+    LaunchProbe probeLaunchState(Context c);
+
     /** 清理旧会话遗留的桌面组件（不动 X / VNC） */
     void killOrphans(Context c);
 
