@@ -1917,7 +1917,7 @@ public class Installer {
                     + "      echo '>>> 浏览器已就绪'\n"
                     + "      rm -f /root/.config/linuxbox/browser-tried\n"
                     + "      mk_icon 浏览器 web-browser /root/browser.sh dock-web.png\n"
-                    + "      if [ -x /usr/bin/galculator ]; then mk_icon 计算器 galculator /usr/bin/galculator dock-app.png; fi\n"
+                    + "      if [ -x /usr/bin/galculator ]; then mk_icon 计算器 galculator /usr/bin/galculator dock-calc.png; fi\n"
                     + "      DISPLAY=:1 xfdesktop --reload >/dev/null 2>&1 || true\n"
                     + "    else\n"
                     + "      echo '>>> 浏览器没装上（下次进桌面再试，也可稍后在软件商城装）'\n"
@@ -1956,11 +1956,24 @@ public class Installer {
                     // 1.33.0：浏览器 / 计算器也放进桌面入口表 —— 三套系统装了什么就显示什么，
                     // 不再出现「Ubuntu 桌面有浏览器图标、Mint 没有」这种按系统分裂的情况。
                     + "if hasb; then mk_icon 浏览器 web-browser /root/browser.sh dock-web.png; fi\n"
-                    + "if [ -x /usr/bin/galculator ]; then mk_icon 计算器 galculator /usr/bin/galculator dock-app.png; fi\n"
+                    + "if [ -x /usr/bin/galculator ]; then mk_icon 计算器 galculator /usr/bin/galculator dock-calc.png; fi\n"
                     + "mk_icon 软件商城 system-software-install /root/store.sh dock-soft.png\n"
                     + "if [ -x /opt/vscode/bin/code ]; then mk_icon 'VS Code' \"applications-development accessories-text-editor\" /root/vscode.sh dock-code.png; fi\n"
                     // 1.14.0：Blender（apt 系可装；装了才有桌面图标）
                     + "if [ -x /usr/bin/blender ]; then mk_icon 'Blender 3D' blender /root/blender.sh dock-blender.png; fi\n"
+                    // 1.35.0：ArtCraft Launcher 桌面快捷方式。容器里用户自己装的（pacman 包），装了才建；
+                    // Exec 指向 /usr/local/bin 包装脚本（修过 winit 在 Xvnc 下把缩放猜成 5.2 的问题），
+                    // 图标用包自带的 256px png。这里直接写 .desktop，不再 mk_icon + 事后 sed：
+                    // gio set 的信任标记要落在最终文件上，改写过文件后 xfdesktop 会当成「未信任的程序启动器」弹确认框。
+                    + "if [ -x /usr/local/bin/artcraft-launcher ]; then\n"
+                    + "  _aci=/usr/share/icons/hicolor/256x256/apps/ai.storyteller.artcraft-launcher.png\n"
+                    + "  [ -f \"$_aci\" ] || _aci=application-x-executable\n"
+                    + "  printf '[Desktop Entry]\\nVersion=1.0\\nType=Application\\nName=ArtCraft\\n"
+                    + "Exec=/usr/local/bin/artcraft-launcher\\nIcon=%s\\nTerminal=false\\n"
+                    + "Categories=Utility;\\nX-LinuxBox=1\\n' \"$_aci\" > /root/Desktop/ArtCraft.desktop\n"
+                    + "  chmod +x /root/Desktop/ArtCraft.desktop 2>/dev/null || true\n"
+                    + "  gio set /root/Desktop/ArtCraft.desktop metadata::trusted true 2>/dev/null || true\n"
+                    + "fi\n"
                     // 1.33.0：桌面图标文字大小三套系统统一。xfdesktop 没设 label-font-name 时跟着
                     // 各发行版 GTK 主题走 —— 真机对比：同样 72px 图标，Mint 上的字比 Ubuntu 小一圈、
                     // 行距还更大。这里往 xfce4-desktop.xml 补一条固定值（xfdesktop 就是读这个属性），
@@ -2502,7 +2515,8 @@ public class Installer {
             copyAssetTo(ctx, "runtime/startdock.sh", new File(rootfs, "root/startdock.sh"));
             copyAssetTo(ctx, "runtime/browser.sh", new File(rootfs, "root/browser.sh"));
             for (String n : new String[]{"dock-app", "dock-files", "dock-term",
-                    "dock-soft", "dock-set", "dock-win", "dock-web", "dock-code", "dock-blender"}) {
+                    "dock-soft", "dock-set", "dock-win", "dock-web", "dock-code", "dock-blender",
+                    "dock-calc"}) {
                 copyAssetTo(ctx, "runtime/" + n + ".png", new File(icons, n + ".png"));
             }
             // 1.14.0：Blender 启动器（软件渲染 / 中文 / 平板缩放）与首选项初始化脚本
@@ -2975,13 +2989,23 @@ public class Installer {
                     + " /usr/bin/epiphany-browser /usr/bin/firefox /usr/lib/firefox/firefox; do"
                     + " [ -x \"$p\" ] && return 0; done; return 1; }\n"
                     + "if hasb; then mk 浏览器 web-browser /root/browser.sh dock-web.png; else rm -f \"$DESK/浏览器.desktop\"; fi\n"
-                    + "mk 计算器 galculator /usr/bin/galculator dock-app.png\n"
+                    + "mk 计算器 galculator /usr/bin/galculator dock-calc.png\n"
                     + "mk 软件商城 system-software-install /root/store.sh dock-soft.png\n"
                     + "[ -x /opt/vscode/bin/code ] && mk 'VS Code' \"applications-development accessories-text-editor\" /root/vscode.sh dock-code.png\n"
                     // 1.14.0：Blender（Ubuntu / Mint 可装；装了才建图标，避免死图标）
                     + "[ -x /usr/bin/blender ] && mk 'Blender 3D' blender /root/blender.sh dock-blender.png\n"
                     + "[ -x /usr/bin/blender ] && [ -x /root/blender-init.sh ] && [ ! -f /root/.config/blender/5.0/config/userpref.blend ] && "
                     + "sh /root/blender-init.sh >/dev/null 2>&1\n"
+                    // 1.35.0：ArtCraft Launcher（容器里用户自装）也在这里补快捷方式，装完软件刷新桌面不会丢
+                    + "if [ -x /usr/local/bin/artcraft-launcher ]; then\n"
+                    + "  _aci=/usr/share/icons/hicolor/256x256/apps/ai.storyteller.artcraft-launcher.png\n"
+                    + "  [ -f \"$_aci\" ] || _aci=application-x-executable\n"
+                    + "  printf '[Desktop Entry]\\nVersion=1.0\\nType=Application\\nName=ArtCraft\\n"
+                    + "Exec=/usr/local/bin/artcraft-launcher\\nIcon=%s\\nTerminal=false\\n"
+                    + "Categories=Utility;\\nX-LinuxBox=1\\n' \"$_aci\" > \"$DESK/ArtCraft.desktop\"\n"
+                    + "  chmod +x \"$DESK/ArtCraft.desktop\" 2>/dev/null\n"
+                    + "  gio set \"$DESK/ArtCraft.desktop\" metadata::trusted true 2>/dev/null\n"
+                    + "fi\n"
                     + "rm -f \"$DESK/软件中心.desktop\"\n"
                     + "rm -f \"$DESK/播放器.desktop\" \"$DESK/办公套件.desktop\"\n"
                     + "exit 0\n";

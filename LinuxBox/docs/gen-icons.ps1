@@ -144,6 +144,35 @@ New-Icon 'dock-set.png' '#8C93A1' '#4B5361' {
   $g.FillEllipse($hole, 104, 104, 48, 48)
 }
 
+# 计算器：青色底 + 白色计算器（屏幕与按键镂空露出底色，等号键橙色）
+New-Icon 'dock-calc.png' '#35C9B4' '#0C8B80' {
+  param($g)
+  $bg = New-Object System.Drawing.Drawing2D.LinearGradientBrush(
+    (New-Object System.Drawing.Point(8, 8)),
+    (New-Object System.Drawing.Point(248, 248)),
+    [System.Drawing.ColorTranslator]::FromHtml('#35C9B4'),
+    [System.Drawing.ColorTranslator]::FromHtml('#0C8B80'))
+  $body = New-RoundedPath 68 44 120 168 26
+  $g.FillPath($white, $body)
+  # 屏幕：比底色略深一档，像一块点亮的液晶屏
+  $screen = New-RoundedPath 84 60 88 42 10
+  $screenBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 10, 102, 94))
+  $g.FillPath($screenBrush, $screen)
+  for ($r = 0; $r -lt 4; $r++) {
+    for ($c = 0; $c -lt 3; $c++) {
+      $x = 84 + $c * 33
+      $y = 114 + $r * 24
+      $key = New-RoundedPath $x $y 22 16 5
+      if ($r -eq 3 -and $c -eq 2) {
+        $eq = New-Object System.Drawing.SolidBrush([System.Drawing.ColorTranslator]::FromHtml('#FFC857'))
+        $g.FillPath($eq, $key)
+      } else {
+        $g.FillPath($bg, $key)
+      }
+    }
+  }
+}
+
 # 3D / Blender：Blender 橙底 + 白色轨道环（1.14.0）
 New-Icon 'dock-blender.png' '#FFA434' '#E2570C' {
   param($g)
