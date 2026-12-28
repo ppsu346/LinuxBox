@@ -114,12 +114,20 @@ class PluginManager(object):
         return list(self._plugins)
 
     def _stat(self):
-        """目录 mtime + 文件数/大小，轻量感知外部改动（无子进程）。"""
+        """每个清单的 mtime/size 签名，原地修改已有 JSON 也能被感知（无子进程）。"""
         try:
-            st = os.stat(self.dir())
-            return (st.st_mtime_ns, len(os.listdir(self.dir())))
+            entries = []
+            for n in sorted(os.listdir(self.dir())):
+                if not n.endswith(".json"):
+                    continue
+                try:
+                    st = os.stat(os.path.join(self.dir(), n))
+                    entries.append((n, st.st_mtime_ns, st.st_size))
+                except Exception:
+                    pass
+            return tuple(entries)
         except Exception:
-            return (0, 0)
+            return ()
 
     def tick(self):
         now = time.time()

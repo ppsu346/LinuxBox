@@ -6,7 +6,9 @@ param(
     [switch]$Offline,
     # 1.34.0：版本号参数化，便于在不动 Config.APP_VERSION（界面显示）的前提下打测试包
     [string]$Version = "1.34.0",
-    [int]$VersionCode = 64
+    [int]$VersionCode = 64,
+    # 1.35.0-r1（BUILD-002）：正式发布包必须 -Release，清单 debuggable=false
+    [switch]$Release
 )
 
 # 1.34.0：改为 Continue + 显式检查 $LASTEXITCODE —— javac 的 deprecation 提示走 stderr，
@@ -65,6 +67,13 @@ $manifestOut = Join-Path $OUT "AndroidManifest.build.xml"
 $mf = [System.IO.File]::ReadAllText($manifestSrc, [System.Text.Encoding]::UTF8)
 $mf = [regex]::Replace($mf, 'android:versionCode="[^"]*"', 'android:versionCode="' + $VERSION_CODE + '"')
 $mf = [regex]::Replace($mf, 'android:versionName="[^"]*"', 'android:versionName="' + $VERSION + '"')
+if ($Release) {
+    # 1.35.0-r1（BUILD-002）：Release 强制关闭调试能力，源码清单保留 true 仅供本地 Debug 构建
+    $mf = [regex]::Replace($mf, 'android:debuggable="[^"]*"', 'android:debuggable="false"')
+    Write-Host "Release 构建：debuggable=false" -ForegroundColor Yellow
+} else {
+    Write-Host "Debug 构建：debuggable=true（不可作为正式发布包）" -ForegroundColor Yellow
+}
 [System.IO.File]::WriteAllText($manifestOut, $mf, (New-Object System.Text.UTF8Encoding($false)))
 & "$BT\aapt2.exe" link `
     -o $baseApk `
@@ -110,7 +119,10 @@ if ($existing) { $existing.Delete() }
 # 手工写入 assets（保证条目名使用正斜杠，Android AssetManager 只认 "/"）
 $assetsDir = Join-Path $SRC "assets"
 if (Test-Path $assetsDir) {
-    Get-ChildItem -Recurse -File $assetsDir | ForEach-Object {
+    # 1.35.0-r1（BUILD-001）：本地自检产生的 pyc / __pycache__ 绝不打进 APK
+    Get-ChildItem -Recurse -File $assetsDir |
+        Where-Object { $_.Extension -ne '.pyc' -and $_.FullName -notmatch '\\__pycache__\\' } |
+        ForEach-Object {
         $rel = $_.FullName.Substring($assetsDir.Length).TrimStart('\', '/').Replace('\', '/')
         $entryName = "assets/" + $rel
         $old = $zip.GetEntry($entryName)
@@ -129,13 +141,22 @@ Remove-Item -Force $aligned -ErrorAction SilentlyContinue
 if ($LASTEXITCODE -ne 0) { throw "zipalign 失败" }
 
 Write-Host "[7/7] 签名 (apksigner)" -ForegroundColor Cyan
+# 1.35.0-r1（BUILD-002）：口令不入库、不写日志，只从环境变量或本地 keystore/keystore.pass 读取
+$ksPass = $env:LINUXBOX_KS_PASS
+if (-not $ksPass) {
+    $passFile = Join-Path $ProjectRoot "keystore\keystore.pass"
+    if (Test-Path $passFile) { $ksPass = (Get-Content -LiteralPath $passFile -Raw).Trim() }
+}
+if (-not $ksPass) {
+    throw "缺少签名口令：请设置环境变量 LINUXBOX_KS_PASS，或提供 keystore\keystore.pass（该文件不入库）"
+}
 $ks = Join-Path $ProjectRoot "keystore\linuxbox.jks"
 if (-not (Test-Path $ks)) {
     Write-Host "未找到 keystore\linuxbox.jks：将生成新的签名密钥（新密钥签出的 APK 不能覆盖安装旧版本）" -ForegroundColor Yellow
     New-Item -ItemType Directory -Path (Split-Path $ks) -Force | Out-Null
     & "$env:JAVA_HOME\bin\keytool.exe" -genkeypair -v `
         -keystore $ks -alias linuxbox -keyalg RSA -keysize 2048 -validity 10950 `
-        -storepass linuxbox2026 -keypass linuxbox2026 `
+        -storepass $ksPass -keypass $ksPass `
         -dname "CN=LinuxBox, OU=Home, O=LinuxBox, L=Guangzhou, ST=Guangdong, C=CN"
     if ($LASTEXITCODE -ne 0) { throw "keytool 失败" }
 }
@@ -145,7 +166,7 @@ $final = Join-Path $DIST "掌上Linux-$VERSION$suffix.apk"
 Remove-Item -Force $final -ErrorAction SilentlyContinue
 & "$BT\apksigner.bat" sign `
     --ks $ks --ks-key-alias linuxbox `
-    --ks-pass pass:linuxbox2026 --key-pass pass:linuxbox2026 `
+    --ks-pass "pass:$ksPass" --key-pass "pass:$ksPass" `
     --min-sdk-version 26 `
     --out $final $aligned
 if ($LASTEXITCODE -ne 0) { throw "apksigner 签名失败" }

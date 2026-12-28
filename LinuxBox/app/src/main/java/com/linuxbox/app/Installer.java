@@ -202,6 +202,9 @@ public class Installer {
                     true, "跳过已安全完成的 download 阶段");
         }
         if (!skipDownload) {
+        // 1.35.0-r1（INS-002-02）：重新写镜像前先作废旧完成标记
+        //noinspection ResultOfMethodCallIgnored
+        InstallRecovery.archiveStamp(archive).delete();
         if (flavor.bundledAsset != null && assetExists(flavor.bundledAsset)) {
             log("使用安装包内置的系统镜像（离线，无需联网）");
             if (archive.exists()) {
@@ -209,11 +212,9 @@ public class Installer {
                 archive.delete();
             }
             copyAsset(flavor.bundledAsset, archive);
+            InstallRecovery.markArchiveComplete(archive);
             log("✓ 内置镜像已释放：" + human(archive.length()));
             cb.progress(58, "内置镜像已就绪");
-        } else if (archive.exists() && archive.length() > (expect * 95 / 100)) {
-            log("✓ 已存在完整镜像包，跳过下载（" + human(archive.length()) + "）");
-            cb.progress(60, "镜像已就绪");
         } else {
             if (archive.exists()) {
                 log("发现未完成的下载（" + human(archive.length()) + "），将尝试断点续传");
@@ -250,6 +251,8 @@ public class Installer {
             });
             }
         }
+        // 只有内置释放 / 导入 / 下载（含 416 已完整）确实正常结束，才写完成标记
+        InstallRecovery.markArchiveComplete(archive);
         } // if (!skipDownload) —— INS-002 跳过已完成阶段
 
         // 3. 解压
@@ -259,9 +262,10 @@ public class Installer {
         if (got <= 0) {
             throw new IOException("系统镜像不存在或为空：" + archive.getName());
         }
-        if (expect > 0 && got < expect * 95 / 100) {
-            throw new IOException("系统镜像不完整：" + human(got) + " / 期望约 " + human(expect)
-                    + "，可重试（支持断点续传）或更换下载镜像");
+        // 1.35.0-r1（INS-002-02）：完整性 = 完成标记 + 长度一致 + gzip 头 + 95% 下限
+        if (!InstallRecovery.archiveComplete(archive, expect)) {
+            throw new IOException("系统镜像未完成下载或完整性校验失败：" + human(got)
+                    + " / 期望约 " + human(expect) + "，可重试（支持断点续传）或更换下载镜像");
         }
         cb.progress(60, "解压系统镜像");
         log("");
@@ -312,9 +316,11 @@ public class Installer {
     }
 
     /**
-     * 1.35.0（INS-001）：带清理守卫的安装事务。
-     * 清理失败绝不覆盖解压；解压与配置先落临时 stage，旧 rootfs 移入 backup，
-     * 仅当 backup 严格清空且 stage 提交成功后才进入自检；任一步失败按 Journal 回滚。
+     * 1.35.0（INS-001 / r1）：带清理守卫的安装事务。
+     * 清理失败绝不覆盖解压；解压与配置先落临时 stage，旧 rootfs 移入 backup。
+     * r1：旧 backup 必须保留到新 rootfs 容器自检通过之后才允许清理；自检失败/中断时
+     * 先把新 rootfs 移入 stage 再恢复 backup，回滚未确认成功时 finally 不删 backup，
+     * 下次安装由 recoverLeftovers 按 Journal 与目录实际状态恢复。
      */
     private void extractConfigureAndVerify(OsFlavor flavor, File archive, long got, String session) throws Exception {
         File rootfs = Config.rootfsDir(app, flavor);
@@ -333,6 +339,8 @@ public class Installer {
         InstallJournal.tx(app, tx.name);
         boolean hadOld = false;
         boolean committed = false;
+        /** 1.35.0-r1：事务现场是否安全，决定 finally 能否删除 backup */
+        boolean txSafe = true;
         try {
             // 旧 rootfs 整体 rename 到备份，保证失败可回滚，绝不边删边覆盖
             if (rootfs.exists()) {
@@ -383,20 +391,14 @@ public class Installer {
             InstallJournal.stage(app, InstallStage.CONFIGURE, "写入软件源、DNS 与常用配置");
             configure(tx.stage, flavor);
 
-            // 新系统已就绪，才真正清理旧 rootfs，并复检目录确实清空
-            if (hadOld) {
-                InstallJournal.stage(app, InstallStage.EXTRACT, "清理旧 rootfs 并复检为空");
-                log("  新系统已在临时目录就绪，开始清理旧 rootfs…");
-                RootfsTransaction.cleanOrThrow(app, flavor, tx.backup, "旧 rootfs 清理失败");
-            }
-
-            // 原子提交
+            // 1.35.0-r1（INS-001-01）：旧 rootfs 备份必须保留到新系统容器自检通过之后。
+            // 之前在提交前就清空 backup，自检失败时 rollbackTx 已无旧系统可恢复。
+            // 原子提交（此时 tx.backup 仍是唯一可恢复的旧系统）
             if (!tx.stage.renameTo(rootfs)) {
                 throw new IOException("安装事务提交失败：无法将临时目录改名为 " + rootfs.getAbsolutePath());
             }
             committed = true;
-            InstallJournal.tx(app, "");
-            log("  ✓ 安装事务已提交：" + tx.name);
+            log("  ✓ 安装事务已提交（旧系统仍在备份，待自检通过后清理）：" + tx.name);
             InstallDiagnostics.recovery(app, logSession, flavor.id, InstallStage.EXTRACT.id,
                     true, "安装事务提交成功：" + tx.name);
 
@@ -433,11 +435,32 @@ public class Installer {
             if (!pass) {
                 throw new IOException("容器自检未通过（proot 无法启动），请把日志反馈给开发者");
             }
+            // 1.35.0-r1（INS-001-01）：只有新系统通过容器自检，才允许删除旧系统备份。
+            // 清理失败不回滚（新系统已验证可用），仅保留事务目录交下次 recoverLeftovers 处理。
+            if (hadOld && tx.backup.exists()) {
+                InstallJournal.stage(app, InstallStage.EXTRACT, "自检通过后清理旧 rootfs 备份并复检为空");
+                log("  ✓ 自检通过，开始清理旧 rootfs 备份…");
+                try {
+                    RootfsTransaction.cleanOrThrow(app, flavor, tx.backup, "旧 rootfs 备份清理失败");
+                } catch (Exception e) {
+                    log("! 旧系统备份清理失败，已保留待下次恢复：" + tx.backup.getName()
+                            + "（" + (e.getMessage() == null ? e.toString() : e.getMessage()) + "）");
+                    InstallDiagnostics.recovery(app, logSession, flavor.id, InstallStage.EXTRACT.id,
+                            false, "自检通过但旧备份清理失败，保留事务目录待下次恢复：" + tx.name);
+                }
+            }
             Config.savePrefs(app);
         } catch (Exception e) {
-            rollbackTx(flavor, tx, committed, hadOld);
+            // 1.35.0-r1（INS-001-01）：回滚未确认成功时，finally 不得删除 backup
+            txSafe = rollbackTx(flavor, tx, committed, hadOld);
             throw e;
         } finally {
+            if (!txSafe) {
+                InstallJournal.tx(app, tx.name);
+                log("! 事务回滚未完全成功，已保留事务目录与旧系统备份，记入 Journal 待恢复：" + tx.name);
+                InstallDiagnostics.recovery(app, logSession, flavor.id, InstallStage.EXTRACT.id,
+                        false, "事务回滚未完全成功，保留 backup：" + tx.name);
+            } else {
             boolean cleaned = RootfsTransaction.finishTx(app, flavor, tx);
             if (cleaned && !tx.backup.exists() && !tx.stage.exists()) {
                 InstallJournal.tx(app, "");
@@ -449,11 +472,15 @@ public class Installer {
                 InstallDiagnostics.recovery(app, logSession, flavor.id, InstallStage.EXTRACT.id,
                         false, "事务目录未清理干净，记入 Journal 待下次恢复：" + tx.name);
             }
+            }
         }
     }
 
-    /** 事务失败回滚：优先把旧系统原位恢复，再清理临时解压目录 */
-    private void rollbackTx(OsFlavor flavor, RootfsTransaction.Tx tx, boolean committed, boolean hadOld) {
+    /**
+     * 事务失败回滚：优先把旧系统原位恢复，再清理临时解压目录。
+     * @return 现场是否安全（true 才允许 finally 删除事务目录，false 必须保留 backup）
+     */
+    private boolean rollbackTx(OsFlavor flavor, RootfsTransaction.Tx tx, boolean committed, boolean hadOld) {
         boolean restored = false;
         try {
             File rootfs = Config.rootfsDir(app, flavor);
@@ -487,6 +514,7 @@ public class Installer {
                     restored, restored ? "事务回滚完成，旧系统已恢复或现场干净"
                             : "事务回滚未完全成功，详见 install.log 与 install-diagnostics.txt");
         }
+        return restored;
     }
 
     /**
@@ -1973,6 +2001,8 @@ public class Installer {
                     + "Categories=Utility;\\nX-LinuxBox=1\\n' \"$_aci\" > /root/Desktop/ArtCraft.desktop\n"
                     + "  chmod +x /root/Desktop/ArtCraft.desktop 2>/dev/null || true\n"
                     + "  gio set /root/Desktop/ArtCraft.desktop metadata::trusted true 2>/dev/null || true\n"
+                    + "else\n"
+                    + "  rm -f /root/Desktop/ArtCraft.desktop\n"
                     + "fi\n"
                     // 1.33.0：桌面图标文字大小三套系统统一。xfdesktop 没设 label-font-name 时跟着
                     // 各发行版 GTK 主题走 —— 真机对比：同样 72px 图标，Mint 上的字比 Ubuntu 小一圈、
@@ -3005,6 +3035,8 @@ public class Installer {
                     + "Categories=Utility;\\nX-LinuxBox=1\\n' \"$_aci\" > \"$DESK/ArtCraft.desktop\"\n"
                     + "  chmod +x \"$DESK/ArtCraft.desktop\" 2>/dev/null\n"
                     + "  gio set \"$DESK/ArtCraft.desktop\" metadata::trusted true 2>/dev/null\n"
+                    + "else\n"
+                    + "  rm -f \"$DESK/ArtCraft.desktop\"\n"
                     + "fi\n"
                     + "rm -f \"$DESK/软件中心.desktop\"\n"
                     + "rm -f \"$DESK/播放器.desktop\" \"$DESK/办公套件.desktop\"\n"

@@ -91,6 +91,17 @@ class ConfigError(Exception):
     pass
 
 
+def _deep_merge(default, data):
+    """1.35.0-r1（DS-002-02）：嵌套字典也补默认键，用户自定义值优先。"""
+    out = copy.deepcopy(default)
+    for k, v in (data or {}).items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _deep_merge(out[k], v)
+        else:
+            out[k] = copy.deepcopy(v)
+    return out
+
+
 class DesktopConfig(object):
     def __init__(self, conf_dir, logger=None):
         self.conf_dir = conf_dir
@@ -181,10 +192,8 @@ class DesktopConfig(object):
                 self._atomic_write(path, data)
             except Exception:
                 pass
-        # 与默认值合并：缺键补默认，用户已有的键保留（不做深层覆盖）
-        merged = copy.deepcopy(default)
-        merged.update(data)
-        return merged
+        # 1.35.0-r1（DS-002-02）：嵌套默认值（如 shortcuts.bindings）也要升级补齐
+        return _deep_merge(default, data)
 
     def _migrate(self, module, data, from_version):
         v = from_version
@@ -238,11 +247,40 @@ class DesktopConfig(object):
                         for m in MODULES)
 
     # ---------- 写 ----------
+    @staticmethod
+    def _cross_process_lock(path):
+        """1.35.0-r1（DS-002-01）：读改写全程持 flock，避免多进程互相覆盖。"""
+        import contextlib
+
+        @contextlib.contextmanager
+        def _guard():
+            f = None
+            fcntl = None
+            try:
+                import fcntl as _fcntl
+                fcntl = _fcntl
+                f = open(path + ".lock", "a")
+            except Exception:
+                pass
+            if f is not None:
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                if f is not None:
+                    try:
+                        fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+                    except Exception:
+                        pass
+                    f.close()
+        return _guard()
+
     def set(self, module, key, value, publish=None):
         if module not in DEFAULTS:
             return False
-        with self._lock:
-            data = copy.deepcopy(self._cache.get(module) or self._load(module))
+        with self._lock, self._cross_process_lock(self.path(module)):
+            # 锁内重读最新文件，不能拿本进程旧缓存做读改写
+            data = copy.deepcopy(self._load(module))
             if data.get(key) == value:
                 return True
             data[key] = value
@@ -263,9 +301,8 @@ class DesktopConfig(object):
     def replace(self, module, data, publish=None):
         if module not in DEFAULTS or not isinstance(data, dict):
             return False
-        with self._lock:
-            merged = copy.deepcopy(DEFAULTS[module])
-            merged.update(data)
+        with self._lock, self._cross_process_lock(self.path(module)):
+            merged = _deep_merge(DEFAULTS[module], data)
             merged["schema_version"] = SCHEMA_VERSION
             try:
                 self._atomic_write(self.path(module), merged)

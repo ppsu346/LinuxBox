@@ -425,13 +425,23 @@ public final class RuntimeManager {
 
     /** 操作结束：落结果 → 释放引用 → 主线程回调监听器；成功启动的 25 秒后补一次健康快照 */
     private void finish(Context c, final Op op, long t0, final RuntimeResult r) {
-        op.result = r;
+        // 1.35.0-r1（RT-001-01）：已过期操作绝不派发成功结果，避免旧操作让 UI 进入桌面
+        final RuntimeResult result;
+        if (!isCurrent(op) && r.ok) {
+            result = new RuntimeResult(false, RuntimeResult.CANCELLED, state, "cancelled",
+                    "已被新的操作取代", op.sid, elapsed(t0));
+            RuntimeLog.write(c, op.sid, "runtime",
+                    "op#" + op.id + " success downgraded to CANCELLED (superseded by op#" + GEN.get() + ")");
+        } else {
+            result = r;
+        }
+        op.result = result;
         op.done = true;
         CURRENT.compareAndSet(op, null);
         // 1.35.0（RT-004）：成功启动（RUNNING / DEGRADED）后启动三层状态同步心跳。
         // 首次仍在 25 秒后进行 —— 端口刚通时 start-desktop.sh 还在收尾
         // （先起 dock 再 pkill/重起 xfwm4、xfdesktop），立刻查会把正常启动误判成降级。
-        if (r.ok && (r.state == RuntimeState.RUNNING || r.state == RuntimeState.DEGRADED)) {
+        if (result.ok && (result.state == RuntimeState.RUNNING || result.state == RuntimeState.DEGRADED)) {
             scheduleSyncLoop(c.getApplicationContext(), op.id);
         }
         MAIN.post(new Runnable() {
@@ -439,7 +449,7 @@ public final class RuntimeManager {
             public void run() {
                 for (RuntimeListener l : op.listeners) {
                     try {
-                        l.onFinished(r);
+                        l.onFinished(result);
                     } catch (Exception ignored) {
                     }
                 }
@@ -605,9 +615,15 @@ public final class RuntimeManager {
                 }
                 op.stage = "ready";
                 emit(c, op, "runtime", "✓ 桌面已就绪");
-                Config.setRunningFlavor(cfg.flavorId);
-                Config.setAppliedGeometry(want);
-                Config.savePrefs(c);
+                // 1.35.0-r1（RT-001-01）：代次检查 + 全局状态/Config 写入在同一临界区
+                synchronized (LOCK) {
+                    if (!isCurrent(op)) {
+                        return cancelledResult(c, op, t0);
+                    }
+                    Config.setRunningFlavor(cfg.flavorId);
+                    Config.setAppliedGeometry(want);
+                    Config.savePrefs(c);
+                }
                 // 1.35.0（RT-004）：启动结果按 Runtime / Display / Desktop 三层实测落状态
                 RuntimeLayers readyLayers = RuntimeHealthChecker.check(c, OsFlavor.byId(cfg.flavorId)).layers;
                 layers = readyLayers;
@@ -744,9 +760,15 @@ public final class RuntimeManager {
                 return handleCancel(c, op, t0);
             }
             op.stage = "ready";
-            Config.setRunningFlavor(cfg.flavorId);
-            Config.setAppliedGeometry(cfg.wantedGeometry());
-            Config.savePrefs(c);
+            // 1.35.0-r1（RT-001-01）：代次检查 + 全局状态/Config 写入在同一临界区
+            synchronized (LOCK) {
+                if (!isCurrent(op)) {
+                    return cancelledResult(c, op, t0);
+                }
+                Config.setRunningFlavor(cfg.flavorId);
+                Config.setAppliedGeometry(cfg.wantedGeometry());
+                Config.savePrefs(c);
+            }
             RuntimeLayers readyLayers = RuntimeHealthChecker.check(c, OsFlavor.byId(cfg.flavorId)).layers;
             layers = readyLayers;
             RuntimeState readyState = readyLayers.allOk()
@@ -839,6 +861,23 @@ public final class RuntimeManager {
                 "stop", msg, op.sid, elapsed(t0));
     }
 
+    /** 1.35.0-r1（RT-003-01）：恢复被取消时收敛终态：清理复检通过→STOPPED，否则→ERROR */
+    private RuntimeResult recoverCancel(Context c, Op op, long t0, String flavorBefore) {
+        if (!isCurrent(op)) {
+            return cancelledResult(c, op, t0);
+        }
+        StopProbe probe = cleanupCancelledLaunch(c);
+        if (probe != null && probe.clean()) {
+            BACKEND.clearLocks(c);
+            Config.setRunningFlavor("");
+            Config.savePrefs(c);
+            setState(c, op, RuntimeState.STOPPED, "cancelled", "恢复已取消，清理复检通过");
+            return new RuntimeResult(false, RuntimeResult.USER_CANCELLED, RuntimeState.STOPPED,
+                    "cancelled", "已取消恢复并清理桌面进程", op.sid, elapsed(t0));
+        }
+        return stopFailure(c, op, t0, false, probe, flavorBefore, "取消恢复后清理复检未通过");
+    }
+
     /**
      * 1.35.0（RT-002）：异常恢复 —— 先重新检查实际进程状态并彻底清理所有会话，
      * 确认干净后才按当前配置重新启动；清理不干净则停在 ERROR，绝不盲目 launch。
@@ -852,14 +891,15 @@ public final class RuntimeManager {
         String flavorBefore = Config.runningFlavor();
         for (int round = 1; round <= 3; round++) {
             if (isCancelled(op)) {
-                return cancelledResult(c, op, t0);
+                // 1.35.0-r1（RT-003-01）：恢复取消必须收敛到 STOPPED 或 ERROR，不能停在 RECOVERING
+                return recoverCancel(c, op, t0, flavorBefore);
             }
             BACKEND.stopProcesses(c, true);
             BACKEND.killOrphans(c);
             BACKEND.killStaleDesktopSessions(c);
             BACKEND.waitPort(false, 2, null, op.cancelled);
             if (isCancelled(op)) {
-                return cancelledResult(c, op, t0);
+                return recoverCancel(c, op, t0, flavorBefore);
             }
             StopProbe p = BACKEND.probeStopState(c, true);
             log(c, op, "recover cleanup round#" + round + " " + p.toText());
@@ -1066,6 +1106,8 @@ public final class RuntimeManager {
     private static HealthReport syncFromActual(Context c, String sid) {
         HealthReport report = RuntimeHealthChecker.checkAndLog(c);
         RuntimeLayers fresh = report.layers;
+        // 1.35.0-r1（RT-001-01）：状态推导与提交全部在 LOCK 内，并在提交前复查代次
+        synchronized (LOCK) {
         layers = fresh;
         Op cur = CURRENT.get();
         if (cur != null && !cur.done) {
@@ -1108,6 +1150,7 @@ public final class RuntimeManager {
                         + fresh.toText() + "\n"
                         + "state=" + target + " phase=layer-sync msg=" + stateMessage + "\n\n"
                         + report.toText());
+        }
         return report;
     }
 
@@ -1219,12 +1262,16 @@ public final class RuntimeManager {
     private void setState(Context c, Op op, RuntimeState s, String phase, String msg) {
         String ph = phase == null ? "" : phase;
         String m = msg == null ? "" : msg;
-        boolean current = isCurrent(op);
-        if (current) {
-            state = s;
-            statePhase = ph;
-            stateMessage = m;
-            mismatchStreak = 0;
+        boolean current;
+        // 1.35.0-r1（RT-001-01）：代次检查与状态写入必须与 submit() 用同一把锁
+        synchronized (LOCK) {
+            current = isCurrent(op);
+            if (current) {
+                state = s;
+                statePhase = ph;
+                stateMessage = m;
+                mismatchStreak = 0;
+            }
         }
         RuntimeLog.write(c, op.sid, "state", (current ? "" : "stale ") + s + " phase=" + ph + " " + m);
     }

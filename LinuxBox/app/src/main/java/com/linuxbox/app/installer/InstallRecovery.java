@@ -7,6 +7,7 @@ import com.linuxbox.app.OsFlavor;
 import com.linuxbox.app.runtime.RuntimeLog;
 
 import java.io.File;
+import java.io.FileOutputStream;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.LinkedHashSet;
@@ -98,7 +99,13 @@ public final class InstallRecovery {
      */
     public static OsFlavor recoveryFlavor(Context c) {
         Pending p = inspect(c, null);
-        if (p.state != State.INTERRUPTED || p.journal == null || p.journalFlavor.isEmpty()) {
+        if (p.journal == null || p.journalFlavor.isEmpty()) {
+            return null;
+        }
+        // 1.35.0-r1（INS-002-01）：FAILED 且 Journal 仍保留 tx，说明 finishTx 清理失败，
+        // 残留事务必须按 Journal 发行版处理，不能沿用首页当前选择。
+        boolean failedWithTx = p.state == State.FAILED && !p.journal.tx.isEmpty();
+        if (p.state != State.INTERRUPTED && !failedWithTx) {
             return null;
         }
         OsFlavor f = OsFlavor.byId(p.journalFlavor);
@@ -128,12 +135,75 @@ public final class InstallRecovery {
         }
         OsFlavor f = flavor != null ? flavor : OsFlavor.byId(s.flavorId);
         if (f != null && done.contains(InstallStage.DOWNLOAD.id)) {
-            long have = f.archive(c).length();
-            if (f.baseSize > 0 && have >= f.baseSize * 95 / 100) {
+            // 1.35.0-r1（INS-002-02）：不能只凭 95% 文件大小，必须与完成标记 + 产物校验绑定
+            if (archiveComplete(f.archive(c), f.baseSize)) {
                 out.add(InstallStage.DOWNLOAD.id);
             }
         }
         return out;
+    }
+
+    /** 镜像「下载/释放完成」标记文件，内容记录完成时的文件长度 */
+    public static File archiveStamp(File archive) {
+        return new File(archive.getAbsolutePath() + ".ok");
+    }
+
+    /** 仅在下载、内置镜像释放或导入确实正常结束后调用 */
+    public static void markArchiveComplete(File archive) {
+        if (archive == null || !archive.isFile() || archive.length() <= 0) {
+            return;
+        }
+        File st = archiveStamp(archive);
+        File tmp = new File(st.getAbsolutePath() + ".tmp");
+        try {
+            FileOutputStream f = new FileOutputStream(tmp);
+            f.write((String.valueOf(archive.length()) + "\n").getBytes("UTF-8"));
+            f.flush();
+            f.close();
+            //noinspection ResultOfMethodCallIgnored
+            st.delete();
+            tmp.renameTo(st);
+        } catch (Exception ignored) {
+        } finally {
+            //noinspection ResultOfMethodCallIgnored
+            tmp.delete();
+        }
+    }
+
+    /** 标记长度与实际长度一致 + gzip 头 + 95% 下限，才算可安全复用/解压 */
+    public static boolean archiveComplete(File archive, long expect) {
+        if (archive == null || !archive.isFile()) {
+            return false;
+        }
+        long len = archive.length();
+        if (len <= 18 || (expect > 0 && len < expect * 95 / 100)) {
+            return false;
+        }
+        String recorded = readSmall(archiveStamp(archive));
+        if (recorded == null || !recorded.equals(String.valueOf(len))) {
+            return false;
+        }
+        try {
+            java.io.FileInputStream in = new java.io.FileInputStream(archive);
+            int a = in.read();
+            int b = in.read();
+            in.close();
+            return a == 0x1f && b == 0x8b;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private static String readSmall(File f) {
+        try {
+            java.io.FileInputStream in = new java.io.FileInputStream(f);
+            byte[] buf = new byte[64];
+            int n = in.read(buf);
+            in.close();
+            return n > 0 ? new String(buf, 0, n, "UTF-8").trim() : null;
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     /** 根据中断阶段给出恢复策略（纯文本，写日志用） */
@@ -155,13 +225,17 @@ public final class InstallRecovery {
                 return "将重新开始安装（proot 运行时保留，无需重新释放）";
             case DOWNLOAD: {
                 OsFlavor f = target != null ? target : OsFlavor.byId(s.flavorId);
+                if (f == null) {
+                    // 1.35.0-r1（INS-002-03）：损坏/未知 flavor 的 Journal 不能让恢复入口抛异常
+                    return "安装记录中的发行版不可识别，将按首页选择重新安装";
+                }
                 long have = f.archive(c).length();
                 long expect = f.baseSize;
-                if (expect > 0 && have >= expect * 95 / 100) {
-                    return "镜像包已基本下载完成（" + mb(have) + "），将直接使用现有镜像";
+                if (archiveComplete(f.archive(c), expect)) {
+                    return "镜像包已下载完成并通过校验（" + mb(have) + "），将直接使用现有镜像";
                 }
                 if (have > 0) {
-                    return "镜像包已下载部分（" + mb(have) + " / " + mb(expect) + "），将尝试断点续传";
+                    return "镜像包未通过完整性校验（" + mb(have) + " / " + mb(expect) + "），将续传或重新下载";
                 }
                 return "将重新下载镜像";
             }

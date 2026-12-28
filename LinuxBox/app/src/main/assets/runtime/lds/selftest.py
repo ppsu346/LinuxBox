@@ -197,6 +197,8 @@ def test_integration(d, cache_dir):
     x_off.ok = False
     check("x11 degrade", x_off.activate(1) is False and x_off.strut_top(1, 30, 100) is False)
     hb = HostBridgeAdapter(d, cache_dir=cache_dir)
+    # 1.35.0-r1：自检不依赖真机上 ~/.clipboard 的遗留内容
+    hb.clip_bridge_dir = os.path.join(d, "hb-clip")
     eq("hostbridge missing status", hb.host_status().available, False)
     write(os.path.join(cache_dir, "status"), "battery=73\ncharging=1\nvolume=40\n")
     hs = hb.host_status()
@@ -205,13 +207,16 @@ def test_integration(d, cache_dir):
     check("hostbridge request", hb.request("kbd") and os.path.isfile(os.path.join(d, "req", "kbd")))
     eq("hostbridge clipboard placeholder", hb.read_clipboard(), None)
     eq("hostbridge interface", hb.get_host_info()["interface_version"], 2)
-    da = DistroAdapter(d)
+    # 1.35.0-r1（INS-003-01）：注入 fixture，保证 Ubuntu/Mint/CachyOS 三种环境自检结果一致
+    _release_fixture = os.path.join(d, "os-release-fixture")
+    da = DistroAdapter(d, os_release_path=_release_fixture)
     check("distro fallback valid", da.flavor() in ("ubuntu", "mint", "cachyos"))
     eq("distro/os-release cachyos", _flavor_from_os_release("ID=cachyos\n"), "cachyos")
     eq("distro/os-release mint", _flavor_from_os_release('ID="linuxmint"\n'), "mint")
     eq("distro/system arch", _flavor_from_system("Arch Linux ARM"), "cachyos")
     eq("distro/system ubuntu", _flavor_from_system("Ubuntu"), "ubuntu")
     write(os.path.join(d, "system"), "CachyOS")
+    write(_release_fixture, "ID=cachyos\nNAME=\"Arch Linux ARM\"\n")
     eq("distro cachyos", da.flavor(), "cachyos")
     eq("distro profile", da.profile()["package_manager"], "pacman")
     xf = XfceAdapter(c)
@@ -398,6 +403,20 @@ def test_config_external(d):
     b.set("launcher", "favorites", ["lb-files"])
     eq("config/external reverse", a.get("launcher", "favorites"), ["lb-files"])
     check("config/stamp updated", a._stamps["dock"] == a._stamp("dock"))
+    # 1.35.0-r1（DS-002-01）：两个独立实例改同一文件不同字段，两边修改都必须保留
+    a.set("dock", "position", "top")
+    b.set("dock", "icon_size", 60)
+    final = DesktopConfig(d)
+    eq("config/cross-process merge position", final.get("dock", "position"), "top")
+    eq("config/cross-process merge size", final.get("dock", "icon_size"), 60)
+    # 1.35.0-r1（DS-002-02）：旧版 shortcuts.json 缺嵌套默认键时自动补齐
+    write(os.path.join(d, "shortcuts.json"),
+          json.dumps({"schema_version": SCHEMA_VERSION, "gestures": False,
+                      "bindings": {"Super": "my-launcher"}}))
+    up = DesktopConfig(d)
+    eq("config/deep merge keeps user", up.get("shortcuts", "bindings")["Super"], "my-launcher")
+    eq("config/deep merge adds default", up.get("shortcuts", "bindings")["Super+n"], "notifications")
+    eq("config/deep merge keeps flag", up.get("shortcuts", "gestures"), False)
 
 
 def test_ui_actions(d):
@@ -757,8 +776,20 @@ def test_hostbridge_v2(d, cache_dir):
                                    encoding="utf-8").read() == "abc")
     check("hb2/clipboard x bridge",
           os.path.isfile(os.path.join(sd, "clipd", "in.sig")))
-    write(os.path.join(sd, "clipboard", "in.txt"), "来自宿主")
+    # 1.35.0-r1（DS-016-01）：宿主输入走 ClipBridge 的 ~/.clipboard/in.txt
+    write(os.path.join(sd, "clipd", "in.txt"), "来自宿主")
     eq("hb2/clipboard read", hb.read_clipboard(), "来自宿主")
+    os.remove(os.path.join(sd, "clipd", "in.txt"))
+    write(os.path.join(sd, "clipboard", "in.txt"), "旧路径")
+    eq("hb2/clipboard legacy read", hb.read_clipboard(), "旧路径")
+    # 1.35.0-r1（DS-016-02）：X 剪贴板通道失败不能返回成功
+    _block = os.path.join(sd, "clipd-block")
+    write(_block, "not a dir")
+    hb.clip_bridge_dir = _block
+    eq("hb2/clipboard x failure", hb.write_clipboard("xyz"), False)
+    check("hb2/clipboard x status", hb.last_clipboard_result["x_clipboard_ok"] is False
+          and hb.last_clipboard_result["android_ok"] is True)
+    hb.clip_bridge_dir = os.path.join(sd, "clipd")
     eq("hb2/clipboard empty text", hb.write_clipboard(""), False)
     check("hb2/send notification", hb.send_notification("宿主提示"))
     # 文件互通：把白名单根目录临时指向测试目录（不改真实容器语义）
@@ -777,7 +808,8 @@ def test_hostbridge_v2(d, cache_dir):
         hbm.IMPORT_ROOTS, hbm.EXPORT_ROOTS = old_import, old_export
     diag = hb.diagnostics()
     check("hb2/diagnostics", diag["interface_version"] == 2
-          and diag["requests_sent"] >= 4 and diag["clipboard_writes"] == 1)
+          and diag["requests_sent"] >= 4 and diag["clipboard_writes"] == 1
+          and diag["last_clipboard_result"]["x_clipboard_ok"] is False)
 
 
 def test_theme(d):

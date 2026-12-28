@@ -327,8 +327,9 @@ class DesktopShellCore(object):
             parts = open(pidf, "r", encoding="utf-8").read().strip().split()
             old = int(parts[0])
             ts = float(parts[1]) if len(parts) > 1 else 0.0
-            # 超过 5 分钟的残留 pid 文件不再信任（进程崩溃没删文件时可自愈）
-            if (not ts or now - ts < 300) and self._ui_alive(old, fn):
+            # 1.35.0-r1（DS-005-01）：进程仍活着且命令行匹配就认定实例存活，
+            # 时间戳只作诊断，不能因 PID 文件过期而重复开窗
+            if self._ui_alive(old, fn):
                 return None
         except Exception:
             pass

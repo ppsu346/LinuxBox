@@ -33,9 +33,19 @@ if [ -f "$cdir/lds/selftest.py" ]; then
 fi
 
 pkill -x xfce4-panel 2>/dev/null
+# 1.35.0-r1（DS-018-01）：kill 前校验 /proc/<pid>/cmdline，避免 PID 重用误杀无关进程
 for f in "$PIDF" "$MBF" "$SUPF"; do
   if [ -f "$f" ]; then
-    kill "$(cat "$f")" 2>/dev/null
+    p=$(cat "$f" 2>/dev/null | head -1 | tr -cd '0-9')
+    case "$f" in
+      "$PIDF") want='dock.py' ;;
+      "$MBF")  want='menubar.py' ;;
+      *)       want='lds.supervisor' ;;
+    esac
+    if [ -n "$p" ] && [ -r "/proc/$p/cmdline" ] && \
+       tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | grep -q "$want"; then
+      kill "$p" 2>/dev/null
+    fi
     rm -f "$f"
   fi
 done

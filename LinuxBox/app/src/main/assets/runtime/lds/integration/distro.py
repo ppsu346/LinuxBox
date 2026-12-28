@@ -52,9 +52,11 @@ def _flavor_from_system(text):
 
 
 class DistroAdapter(object):
-    def __init__(self, conf_dir, logger=None):
+    def __init__(self, conf_dir, logger=None, os_release_path=None):
         self.conf_dir = conf_dir
         self._logger = logger
+        # 1.35.0-r1（INS-003-01）：可注入 os-release 路径，自检不依赖当前主机发行版
+        self.os_release_path = os_release_path or "/etc/os-release"
         self.ok = True
 
     def _log(self, *a):
@@ -71,7 +73,7 @@ class DistroAdapter(object):
         Mint 与 Ubuntu 都是 "Ubuntu"，单靠它无法区分三套发行版。
         """
         try:
-            with open("/etc/os-release", "r", encoding="utf-8", errors="replace") as f:
+            with open(self.os_release_path, "r", encoding="utf-8", errors="replace") as f:
                 hit = _flavor_from_os_release(f.read(4096))
             if hit:
                 return hit

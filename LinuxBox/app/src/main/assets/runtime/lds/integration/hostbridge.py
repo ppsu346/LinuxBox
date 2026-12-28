@@ -70,6 +70,7 @@ class HostBridgeAdapter(object):
         self.request_errors = 0
         self.clipboard_reads = 0
         self.clipboard_writes = 0
+        self.last_clipboard_result = {"android_ok": False, "x_clipboard_ok": False}
         self.file_ops = 0
         self.last_error = ""
 
@@ -197,8 +198,14 @@ class HostBridgeAdapter(object):
 
     # ---------- 剪贴板互通 ----------
     def read_clipboard(self):
-        """读宿主递来的剪贴板文本（<conf_dir>/clipboard/in.txt），不读 Android 私有目录。"""
-        body = self._safe_read(os.path.join(self.clipboard_dir, "in.txt"), CLIP_LIMIT)
+        """读宿主递来的剪贴板文本。
+
+        1.35.0-r1（DS-016-01）：Java ClipBridge.send() 写的是 ~/.clipboard/in.txt，
+        优先读 clip_bridge_dir；<conf_dir>/clipboard/in.txt 仅作旧路径兼容回退。
+        """
+        body = self._safe_read(os.path.join(self.clip_bridge_dir, "in.txt"), CLIP_LIMIT)
+        if not body:
+            body = self._safe_read(os.path.join(self.clipboard_dir, "in.txt"), CLIP_LIMIT)
         if body:
             self.clipboard_reads += 1
         return body or None
@@ -224,8 +231,12 @@ class HostBridgeAdapter(object):
                     f.write(str(time.time()))
             except Exception:
                 ok_x = False
-        self.clipboard_writes += 1 if (ok_out and ok_req) else 0
-        return bool(ok_out and ok_req)
+        # 1.35.0-r1（DS-016-02）：X 剪贴板通道失败不能算整体成功；详细状态留诊断
+        self.last_clipboard_result = {"android_ok": bool(ok_out and ok_req),
+                                      "x_clipboard_ok": bool(ok_x)}
+        all_ok = bool(ok_out and ok_req and ok_x)
+        self.clipboard_writes += 1 if all_ok else 0
+        return all_ok
 
     # ---------- 文件互通（用户授权范围内） ----------
     @staticmethod
@@ -314,5 +325,6 @@ class HostBridgeAdapter(object):
                 "clipboard_reads": self.clipboard_reads,
                 "clipboard_writes": self.clipboard_writes,
                 "file_ops": self.file_ops,
+                "last_clipboard_result": dict(self.last_clipboard_result),
                 "last_error": self.last_error,
                 "status": self.host_status().as_dict()}

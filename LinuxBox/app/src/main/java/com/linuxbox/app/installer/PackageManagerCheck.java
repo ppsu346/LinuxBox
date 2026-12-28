@@ -208,7 +208,8 @@ public final class PackageManagerCheck {
             }
         }
         boolean any = !r.lockPaths.isEmpty();
-        boolean busy = PackageProcesses.busy();
+        // 1.35.0-r1（INS-004-01）：只按目标系统的包管理器判定，不混入另一套发行版的进程
+        boolean busy = PackageProcesses.busyFor(r.isApt ? "apt" : "pacman");
         r.lockHeldByProcess = any && busy;
         r.lockState = !any ? NONE : (busy ? HELD : STALE);
         String pm = r.isApt ? "dpkg / apt" : "pacman";

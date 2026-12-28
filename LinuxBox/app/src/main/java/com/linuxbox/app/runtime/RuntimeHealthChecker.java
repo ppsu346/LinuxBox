@@ -37,7 +37,9 @@ public final class RuntimeHealthChecker {
     }
 
     public static HealthReport check(Context c) {
-        return check(c, Config.flavor());
+        // 1.35.0-r1（RT-004-01）：心跳优先检查「当前实际运行」的发行版，而非首页新选中的系统
+        OsFlavor running = OsFlavor.byId(Config.runningFlavor());
+        return check(c, running != null ? running : Config.flavor());
     }
 
     public static HealthReport check(Context c, OsFlavor flavor) {
@@ -48,6 +50,19 @@ public final class RuntimeHealthChecker {
         // 1. rootfs 结构
         if (!rootfs.isDirectory()) {
             r.add("rootfs", "rootfs 目录", HealthItem.FAIL, rootfs.getAbsolutePath() + " 不存在");
+            // 1.35.0-r1（RT-004-01）：rootfs 缺失也必须给出三层结论，不能留全 UNKNOWN 造成假 RUNNING
+            String ps = listProcesses();
+            boolean psOk = ps.length() > 0;
+            boolean port = DesktopService.portOpen();
+            int sessions = psOk ? countProotDesktopSessions(ps) : -1;
+            int xProc = psOk ? countByName(ps, "Xtigervnc") + countByName(ps, "Xvnc") : -1;
+            int xfwm = psOk ? countByName(ps, "xfwm4") : -1;
+            int xfdesk = psOk ? countByName(ps, "xfdesktop") : -1;
+            int dock = psOk ? countArgs(ps, "python3", "dock[.]py") : -1;
+            int menubar = psOk ? countArgs(ps, "python3", "menubar[.]py") : -1;
+            int panel = psOk ? countByName(ps, "xfce4-panel") : -1;
+            r.layers = evaluateLayers(false, false, false, psOk, port, sessions,
+                    xProc, xfwm, xfdesk, dock, menubar, panel);
             return r;
         }
         boolean bash = Config.existsInRootfs(rootfs, "usr/bin/bash")

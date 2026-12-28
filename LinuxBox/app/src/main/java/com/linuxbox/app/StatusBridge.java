@@ -98,11 +98,21 @@ public final class StatusBridge {
         if (dir != null && !dir.isDirectory() && !dir.mkdirs()) {
             return;
         }
+        // 1.35.0-r1（JAVA-001）：临时文件写入后原子替换，避免 Linux 侧读到半截状态
+        File tmp = new File(f.getAbsolutePath() + ".tmp");
         FileOutputStream out = null;
         try {
-            out = new FileOutputStream(f);
+            out = new FileOutputStream(tmp);
             out.write(body.getBytes("UTF-8"));
             out.flush();
+            out.close();
+            out = null;
+            //noinspection ResultOfMethodCallIgnored
+            f.delete();
+            if (!tmp.renameTo(f)) {
+                //noinspection ResultOfMethodCallIgnored
+                tmp.delete();
+            }
         } catch (Throwable ignored) {
         } finally {
             if (out != null) {
@@ -111,6 +121,8 @@ public final class StatusBridge {
                 } catch (Throwable ignored) {
                 }
             }
+            //noinspection ResultOfMethodCallIgnored
+            tmp.delete();
         }
     }
 }

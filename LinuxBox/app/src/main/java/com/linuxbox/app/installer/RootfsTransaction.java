@@ -266,8 +266,9 @@ public final class RootfsTransaction {
     }
 
     /**
-     * 安装开始前清理上次失败/中断留下的同系统事务目录（根据 Journal 恢复）。
-     * 只扫描 .install-tx-<flavorId>-*，绝不触碰其它系统目录；清理失败中止本次安装。
+     * 安装开始前按 Journal 与目录实际状态恢复/清理上次失败、中断留下的同系统事务目录。
+     * 1.35.0-r1（INS-001-01）：backup 可能是唯一可恢复的旧 rootfs，绝不能一律当垃圾删除。
+     * 只扫描 .install-tx-<flavorId>-*，绝不触碰其它系统目录；恢复失败中止本次安装。
      */
     public static void recoverLeftovers(Context c, OsFlavor flavor, String note) throws IOException {
         File sys = Config.sysDir(c);
@@ -288,9 +289,42 @@ public final class RootfsTransaction {
         if (stale.isEmpty()) {
             return;
         }
-        log(c, flavor, "recovery: found " + stale.size() + " stale install tx (" + note + ")");
+        File rootfs = Config.rootfsDir(c, flavor);
+        InstallJournal.Snapshot js = InstallJournal.read(c);
+        // 只有 Journal 明确 DONE 且无事务名，才认定新系统已完整收尾，backup 属于可清理残留
+        boolean verified = js != null && js.stage == InstallStage.DONE && js.tx.isEmpty();
+        log(c, flavor, "recovery: found " + stale.size() + " stale install tx (" + note
+                + ") verified=" + verified);
         for (File d : stale) {
             assertSafeTxDir(c, flavor, d);
+            File backup = new File(d, "backup");
+            if (backup.isDirectory()) {
+                if (!rootfs.exists()) {
+                    // 旧 rootfs 已移入 backup 后崩溃：backup 是唯一可恢复的旧系统
+                    if (!backup.renameTo(rootfs)) {
+                        throw new IOException("无法从事务备份恢复旧 rootfs，已中止安装（旧系统保留在 "
+                                + backup.getAbsolutePath() + "，请勿删除）");
+                    }
+                    log(c, flavor, "recovery: restored old rootfs from " + d.getName() + "/backup");
+                } else if (verified) {
+                    cleanOrThrow(c, flavor, backup, "已验证安装的旧 rootfs 备份清理");
+                } else {
+                    // 新 rootfs 已提交但未确认自检通过：先移走未验证系统，再恢复旧系统
+                    File unverified = new File(d, "unverified");
+                    if (unverified.exists()) {
+                        cleanOrThrow(c, flavor, unverified, "未验证系统残留清理");
+                    }
+                    if (!rootfs.renameTo(unverified)) {
+                        throw new IOException("无法移走未自检的新 rootfs，已中止安装（保留旧系统备份）："
+                                + rootfs.getAbsolutePath());
+                    }
+                    if (!backup.renameTo(rootfs)) {
+                        throw new IOException("无法恢复旧 rootfs，已中止安装（未验证系统保留在 "
+                                + unverified.getAbsolutePath() + "，旧系统仍在 " + backup.getAbsolutePath() + "）");
+                    }
+                    log(c, flavor, "recovery: rolled back unverified rootfs, restored " + d.getName() + "/backup");
+                }
+            }
             cleanOrThrow(c, flavor, d, "安装事务残留清理");
         }
     }
@@ -370,7 +404,8 @@ public final class RootfsTransaction {
             return false;
         }
         String n = dir.getName();
-        return n.startsWith(TX_PREFIX) || "backup".equals(n) || "stage".equals(n);
+        return n.startsWith(TX_PREFIX) || "backup".equals(n) || "stage".equals(n)
+                || "unverified".equals(n);
     }
 
     private static boolean debugFailCleanup(Context c) {

@@ -183,24 +183,30 @@ class NotificationCenter(object):
         return None
 
     def tick(self):
-        """过期清理 + 跨进程同步；只在真的变化时写盘并发事件。"""
+        """过期清理 + 跨进程同步。
+
+        1.35.0-r1（DS-015-01）：过期筛选与写盘必须和 post/dismiss/mark_read 共用
+        同一把文件锁，否则清理进程会用旧缓存覆盖刚发布的新通知。
+        """
+        state = {"changed": False}
+
+        def _expire():
+            if self._sync(force=True):
+                state["changed"] = True
+            now = time.time()
+            keep = [x for x in self._items
+                    if now - float(x.get("ts") or 0) < float(x.get("ttl") or DEFAULT_TTL)]
+            if len(keep) != len(self._items):
+                self._items = keep
+                state["changed"] = True
+
         try:
-            changed = self._sync()
+            self._locked(_expire)
         except Exception:
             return False
-        now = time.time()
-        keep = [x for x in self._items
-                if now - float(x.get("ts") or 0) < float(x.get("ttl") or DEFAULT_TTL)]
-        if len(keep) != len(self._items):
-            self._items = keep
-            try:
-                self._atomic(self._items)
-            except Exception:
-                pass
-            changed = True
-        if changed:
+        if state["changed"]:
             self._publish(ev.NOTIFICATIONS_CHANGED, reason="tick")
-        return changed
+        return state["changed"]
 
     # ---------- 写模型 ----------
     def post(self, title, body="", source="shell", level="info",

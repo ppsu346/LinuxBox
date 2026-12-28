@@ -203,9 +203,17 @@ def main():
     log = _file_logger(conf)
     pidf = os.path.join(conf, "supervisor.pid")
     # 单实例：pid 文件里的进程还活着且不是自己，说明已有监督进程在跑
+    def _cmdline(pid):
+        try:
+            with open("/proc/%d/cmdline" % pid, "rb") as f:
+                return f.read().replace(b"\0", b" ").decode("utf-8", "replace")
+        except Exception:
+            return ""
+
+    # 1.35.0-r1（DS-018-01）：PID 可能已被复用，必须核对命令行
     try:
         old = int(open(pidf, "r", encoding="utf-8").read().strip().split()[0])
-        if old != os.getpid() and os.path.isdir("/proc/%d" % old):
+        if old != os.getpid() and "lds.supervisor" in _cmdline(old):
             log("supervisor already running", old)
             return 0
     except Exception:
@@ -215,17 +223,26 @@ def main():
             f.write("%d\n" % os.getpid())
     except Exception:
         pass
-    sup = DesktopShellSupervisor(conf, logger=log, events=ev.EventBus(logger=log))
-    log("supervisor start", "pid=", os.getpid())
-    while True:
+    try:
+        sup = DesktopShellSupervisor(conf, logger=log, events=ev.EventBus(logger=log))
+        log("supervisor start", "pid=", os.getpid())
+        while True:
+            try:
+                st = sup.tick()
+                if not st["xvnc_running"]:
+                    log("supervisor X gone, exit")
+                    break
+            except Exception as e:
+                log("supervisor tick fail", type(e).__name__)
+            time.sleep(CHECK_INTERVAL)
+    finally:
+        # 1.35.0-r1（DS-018-01）：退出时删除自己的 PID 文件，且只删属于自己的
         try:
-            st = sup.tick()
-            if not st["xvnc_running"]:
-                log("supervisor X gone, exit")
-                break
-        except Exception as e:
-            log("supervisor tick fail", type(e).__name__)
-        time.sleep(CHECK_INTERVAL)
+            cur = int(open(pidf, "r", encoding="utf-8").read().strip().split()[0])
+            if cur == os.getpid():
+                os.unlink(pidf)
+        except Exception:
+            pass
     return 0
 
 
