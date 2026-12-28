@@ -26,15 +26,19 @@ from .windowtracker import WindowTracker
 from .workspaces import WorkspaceManager
 from .dockmanager import DockManager
 from .controlcenter import ControlCenter
+from .notifications import NotificationCenter
+from .theme import ThemeManager
+from .plugins import PluginManager
 
 _instance = None
 
 # DS-010/011/012：按需启动的 LDS UI 进程（由 Integration 层 spawn，UI 不自己执行命令）
 UI_SCRIPTS = {"launchpad": "launchpad.py", "overview": "overview.py",
-              "controlcenter": "controlcenter.py"}
+              "controlcenter": "controlcenter.py", "notifications": "notifications.py"}
 UI_EVENTS = {"launchpad": ev.UI_OPEN_LAUNCHPAD,
              "overview": ev.UI_OPEN_OVERVIEW,
-             "controlcenter": ev.UI_OPEN_CONTROL_CENTER}
+             "controlcenter": ev.UI_OPEN_CONTROL_CENTER,
+             "notifications": ev.UI_OPEN_NOTIFICATION_CENTER}
 
 
 def shell_log(conf_dir=None):
@@ -80,6 +84,9 @@ class DesktopShellCore(object):
         self.control_center = None
         self.layout = None          # DS-013 ResponsiveLayout
         self.shortcuts = None       # DS-014 ShortcutManager
+        self.notifications = None   # DS-015 NotificationCenter
+        self.themes = None          # DS-017 ThemeManager
+        self.plugins = None         # DS-017 PluginManager
         self._ui_last_open = {}
 
     def _module(self, name, factory):
@@ -102,7 +109,8 @@ class DesktopShellCore(object):
         self.x11 = self._module("x11", lambda: X11Adapter(self.log))
         self.windows = self._module("windows", lambda: WindowSource(self.commands, self.log))
         self.host_bridge = self._module("host_bridge",
-                                        lambda: HostBridgeAdapter(self.conf_dir, None, self.log))
+                                        lambda: HostBridgeAdapter(self.conf_dir, None,
+                                                                  self.log, self.commands))
         self.distro = self._module("distro", lambda: DistroAdapter(self.conf_dir, self.log))
         self.xfce = self._module("xfce", lambda: XfceAdapter(self.commands, self.log))
         self.app_registry = self._module(
@@ -133,12 +141,21 @@ class DesktopShellCore(object):
             self.shortcuts = self._module("shortcuts", lambda: ShortcutManager(self, self.log))
         except Exception as e:
             self.log("module optional shortcuts", type(e).__name__)
+        # DS-015 / DS-017：通知中心、主题、插件（纯标准库，装配失败自动降级）
+        self.notifications = self._module("notifications",
+                                          lambda: NotificationCenter(self, self.log))
+        self.themes = self._module("themes", lambda: ThemeManager(self, self.log))
+        self.plugins = self._module("plugins", lambda: PluginManager(self, self.log))
         if self.tracker:
             self.tracker.start()
         self.initialized = True
         self.log("core initialized", "v" + self.version,
                  "degraded=", [k for k, v in self.modules.items() if not v["ok"]],
                  "tracker=", self.tracker.state()["mode"] if self.tracker else "none")
+        # 桌面就绪通知（dedupe 保证多进程初始化只留一条），以及插件的声明式启动钩子
+        self.notify("LinuxBox 桌面已就绪", "桌面壳层已启动，通知中心与主题系统可用",
+                    source="shell", level="info", ttl=1800)
+        self.plugin_tick()
         return self.status()
 
     # ---------- UI 便捷接口 ----------
@@ -183,6 +200,94 @@ class DesktopShellCore(object):
 
     def dock_state(self):
         return self.dock_manager.snapshot() if self.dock_manager else {}
+
+    # ---------- DS-015：通知中心 ----------
+    def notify(self, title, body="", **kw):
+        """Core 统一通知入口；UI 只调这里，不直接碰通知文件。"""
+        return self.notifications.post(title, body, **kw) if self.notifications else None
+
+    def notification_tick(self):
+        return self.notifications.tick() if self.notifications else False
+
+    def notification_unread(self):
+        return self.notifications.unread() if self.notifications else 0
+
+    def run_notification_action(self, nid):
+        """通知上的动作只交给 ShortcutManager 白名单执行，UI 不执行命令。"""
+        if not self.notifications or not self.shortcuts:
+            return False
+        item = self.notifications.get(nid)
+        if not item or not item.get("action"):
+            return False
+        self.notifications.mark_read(nid)
+        return self.shortcuts.execute(item["action"], source="notification:" + nid)
+
+    def open_notification_center(self):
+        return self.open_ui("notifications")
+
+    # ---------- DS-016：HostBridge 桌面集成 ----------
+    def host_capabilities(self):
+        return self.host_bridge.get_host_info() if self.host_bridge else {}
+
+    def clipboard_read(self):
+        return self.host_bridge.read_clipboard() if self.host_bridge else None
+
+    def clipboard_write(self, text):
+        return bool(self.host_bridge and self.host_bridge.write_clipboard(text))
+
+    def import_file(self, path):
+        return self.host_bridge.import_file(path) if self.host_bridge else \
+            {"ok": False, "reason": "hostbridge-degraded"}
+
+    def export_file(self, path):
+        return self.host_bridge.export_file(path) if self.host_bridge else \
+            {"ok": False, "reason": "hostbridge-degraded"}
+
+    def send_host_notification(self, text):
+        """给 Android 宿主发一条提示；同时留一条 LDS 通知便于桌面内查看。"""
+        ok = bool(self.host_bridge and self.host_bridge.send_notification(text))
+        self.notify(text, "已请求在 Android 宿主显示提示", source="host",
+                    level="info", ttl=600)
+        return ok
+
+    # ---------- DS-017：主题与插件 ----------
+    def theme_css(self):
+        return self.themes.css() if self.themes else b""
+
+    def set_theme_preset(self, name):
+        return self.themes.set_preset(name) if self.themes else \
+            {"ok": False, "reason": "theme-manager-degraded"}
+
+    def plugin_tick(self):
+        """消费插件的声明式启动钩子；坏插件在 PluginManager 里已被隔离。"""
+        if not self.plugins:
+            return False
+        cfg = self.config
+        if cfg and not cfg.get("plugins", "enabled", True):
+            return False
+        if cfg and not cfg.get("plugins", "allow_startup", True):
+            return False
+        changed = self.plugins.tick()
+        done = False
+        try:
+            for hook in self.plugins.hooks("notification"):
+                n = hook["notification"]
+                self.notify(n["title"], n.get("body", ""), source="plugin",
+                            level=n.get("level", "info"), ttl=1800)
+                done = True
+        except Exception as e:
+            self.log("plugin hook fail", type(e).__name__)
+        return changed or done
+
+    # ---------- DS-018：壳层监控诊断 ----------
+    def supervisor_diagnostics(self):
+        import json as _json
+        try:
+            with open(os.path.join(self.conf_dir, "supervisor.json"),
+                      "r", encoding="utf-8") as f:
+                return _json.load(f)
+        except Exception:
+            return {}
 
     # ---------- DS-010/011：按需 UI 进程 ----------
     @staticmethod
@@ -323,6 +428,26 @@ class DesktopShellCore(object):
             d["shortcuts"] = self.shortcuts.diagnostics() if self.shortcuts else {}
         except Exception as e:
             d["shortcuts"] = {"error": str(e)}
+        try:
+            d["notifications"] = self.notifications.diagnostics() if self.notifications else {}
+        except Exception as e:
+            d["notifications"] = {"error": str(e)}
+        try:
+            d["themes"] = self.themes.diagnostics() if self.themes else {}
+        except Exception as e:
+            d["themes"] = {"error": str(e)}
+        try:
+            d["plugins"] = self.plugins.diagnostics() if self.plugins else {}
+        except Exception as e:
+            d["plugins"] = {"error": str(e)}
+        try:
+            d["host_bridge"] = self.host_bridge.diagnostics() if self.host_bridge else {}
+        except Exception as e:
+            d["host_bridge"] = {"error": str(e)}
+        try:
+            d["supervisor"] = self.supervisor_diagnostics()
+        except Exception as e:
+            d["supervisor"] = {"error": str(e)}
         try:
             d["eventbus"] = {"published": self.events.published,
                              "subscribers": self.events.subscribers(),

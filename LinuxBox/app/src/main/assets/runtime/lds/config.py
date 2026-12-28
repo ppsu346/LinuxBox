@@ -13,7 +13,8 @@ import time
 
 from . import SCHEMA_VERSION
 
-MODULES = ("desktop", "dock", "appearance", "launcher", "shortcuts", "workspaces")
+MODULES = ("desktop", "dock", "appearance", "launcher", "shortcuts", "workspaces",
+           "notifications", "plugins")
 
 DEFAULTS = {
     "desktop": {
@@ -40,6 +41,7 @@ DEFAULTS = {
         "theme": "accent",            # 只读镜像：真正落 GTK/XFCE 由 start-desktop.sh 负责
         "dark": True,
         "accent": "",
+        "preset": "dark",             # DS-017 LDS 主题预设（dark/light/contrast）
     },
     "launcher": {
         "schema_version": SCHEMA_VERSION,
@@ -56,6 +58,7 @@ DEFAULTS = {
             "Super+Tab": "switch-window",
             "Super+d": "show-desktop",
             "Super+comma": "control-center",
+            "Super+n": "notifications",
             "Alt+Tab": "switch-window",
             "Ctrl+Alt+t": "terminal",
         },
@@ -64,6 +67,19 @@ DEFAULTS = {
         "schema_version": SCHEMA_VERSION,
         "count": 1,
         "names": ["主桌面"],
+    },
+    # DS-015：通知中心开关（通知实体存在 notifications.json，受 DesktopConfig 原子写保护）
+    "notifications": {
+        "schema_version": SCHEMA_VERSION,
+        "enabled": True,
+        "show_badge": True,
+        "ttl": 3600,
+    },
+    # DS-017：插件系统开关（清单独立在 plugins/*.json，异常隔离由 PluginManager 负责）
+    "plugins": {
+        "schema_version": SCHEMA_VERSION,
+        "enabled": True,
+        "allow_startup": True,
     },
 }
 

@@ -305,6 +305,15 @@ class MenuBar(Gtk.Window):
         # 1.15.2：以前这个标签没挂样式类，用主题默认灰色，在深色顶栏上显得发暗
         self.netlbl.get_style_context().add_class("mbtext")
         self.box.pack_end(self._make_clock(), False, False, 0)
+        # DS-015：通知中心入口（右侧状态区的未读数徽标）
+        self.notebtn = Gtk.Button()
+        self.notebtn.get_style_context().add_class("mbbtn")
+        self.notebtn.set_relief(Gtk.ReliefStyle.NONE)
+        self.notelbl = Gtk.Label(label="通知")
+        self.notelbl.get_style_context().add_class("mbtext")
+        self.notebtn.add(self.notelbl)
+        self.notebtn.connect("clicked", lambda *_: CORE.open_notification_center())
+        self.box.pack_end(self.notebtn, False, False, 0)
         self.netlbl.set_margin_start(px(12))
         self.netlbl.set_margin_end(px(2))
         self.box.pack_end(self.netlbl, False, False, 0)
@@ -320,6 +329,7 @@ class MenuBar(Gtk.Window):
         CORE.events.subscribe(lds_ev.WINDOWS_CHANGED, self._on_windows_changed)
         CORE.events.subscribe(lds_ev.WINDOW_ACTIVATED, self._on_windows_changed)
         CORE.events.subscribe(lds_ev.WORKSPACE_CHANGED, self._on_windows_changed)
+        CORE.events.subscribe(lds_ev.NOTIFICATIONS_CHANGED, self._on_notifications_changed)
         GLib.timeout_add(250, self._core_tick)
         GLib.timeout_add_seconds(5, self._refresh)
         GLib.timeout_add(1000, self._tick)
@@ -461,6 +471,10 @@ class MenuBar(Gtk.Window):
         cc = Gtk.MenuItem(label="控制中心")
         cc.connect("activate", lambda *_: CORE.open_control_center())
         m.append(cc)
+        # DS-015：通知中心入口
+        nc = Gtk.MenuItem(label="通知中心")
+        nc.connect("activate", lambda *_: CORE.open_notification_center())
+        m.append(nc)
         m.append(Gtk.SeparatorMenuItem())
         for text, cmd in (("系统设置", ["xfce4-settings-manager"]),
                           ("软件商城", ["/root/store.sh", "synaptic"]),
@@ -620,11 +634,26 @@ class MenuBar(Gtk.Window):
     def _core_tick(self):
         try:
             CORE.tracker_tick()
-            CORE.layout_tick()   # DS-013：档位变化广播 LAYOUT_CHANGED，不重启会话
-            CORE.action_tick()   # DS-014：消费宿主手势/快捷键动作请求
+            CORE.layout_tick()        # DS-013：档位变化广播 LAYOUT_CHANGED，不重启会话
+            CORE.action_tick()        # DS-014：消费宿主手势/快捷键动作请求
+            CORE.notification_tick()  # DS-015：过期清理 + 跨进程通知同步
+            CORE.plugin_tick()        # DS-017：声明式插件钩子（异常隔离）
         except Exception:
             log("core tick fail", traceback.format_exc())
         return True
+
+    def _on_notifications_changed(self, name=None, **kw):
+        GLib.idle_add(self._update_notify_badge)
+        return None
+
+    def _update_notify_badge(self):
+        try:
+            n = CORE.notification_unread()
+            show = n > 0 and bool(CORE.config.get("notifications", "show_badge", True))
+            self.notelbl.set_text(("通知 (%d)" % min(n, 99)) if show else "通知")
+        except Exception:
+            pass
+        return False
 
     def _on_windows_changed(self, name, **payload):
         GLib.idle_add(self._idle_refresh)
@@ -665,6 +694,7 @@ class MenuBar(Gtk.Window):
                 else:
                     c = "#FF786E" if pct <= 20 else "#D9D9D9"
                     self.batlbl.set_markup('<span foreground="%s">电池 %d%%</span>' % (c, pct))
+            self._update_notify_badge()
         except Exception:
             log("refresh fail", traceback.format_exc())
         return True

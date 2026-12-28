@@ -24,12 +24,24 @@ DOCK_STATE_CHANGED = "DockStateChanged"
 UI_OPEN_LAUNCHPAD = "UiOpenLaunchpad"
 UI_OPEN_OVERVIEW = "UiOpenOverview"
 UI_OPEN_CONTROL_CENTER = "UiOpenControlCenter"
+UI_OPEN_NOTIFICATION_CENTER = "UiOpenNotificationCenter"
 LAYOUT_CHANGED = "LayoutChanged"        # DS-013 响应式布局档位变化
 GESTURE_ACTION = "GestureAction"        # DS-014 手势/快捷键动作
 STATUS_UPDATED = "StatusUpdated"
 CONFIG_CHANGED = "ConfigChanged"
 REGISTRY_CHANGED = "RegistryChanged"
 SHELL_DEGRADED = "ShellDegraded"
+# DS-015 通知中心
+NOTIFICATION_POSTED = "NotificationPosted"
+NOTIFICATION_DISMISSED = "NotificationDismissed"
+NOTIFICATIONS_CHANGED = "NotificationsChanged"
+# DS-016 宿主互通
+HOST_STATUS_CHANGED = "HostStatusChanged"
+# DS-017 主题与插件
+THEME_CHANGED = "ThemeChanged"
+PLUGIN_CHANGED = "PluginChanged"
+# DS-018 壳层监控
+SHELL_COMPONENT_RESTARTED = "ShellComponentRestarted"
 
 ALL_EVENTS = tuple(v for k, v in list(globals().items())
                    if k.isupper() and isinstance(v, str) and k != "ALL_EVENTS")

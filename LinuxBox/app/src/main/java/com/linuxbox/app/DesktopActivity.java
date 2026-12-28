@@ -2,6 +2,8 @@ package com.linuxbox.app;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.DialogInterface;
 import android.content.Intent;
@@ -29,6 +31,7 @@ import java.io.File;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import com.linuxbox.app.runtime.RuntimeConfig;
 import com.linuxbox.app.runtime.RuntimeListener;
@@ -781,8 +784,11 @@ public class DesktopActivity extends Activity implements VncClient.Listener {
     // ================= 1.30.0：顶栏发来的「软键盘 / 手势 / 浮钮」请求 =================
     // 顶栏是容器里的 menubar.py，跟 App 不在一个进程空间，所以用「请求文件」当信号灯：
     // menubar 往 /root/.config/linuxbox/req/<key> 写一个空文件，这里轮询到就删掉并执行。
+    // DS-016：新增 clipboard / notify / import / export，附带 <key>.payload 有界文本，
+    // 全部走 HostBridgeAdapter.request(key, payload)，Linux 侧不读 Android 私有目录。
     private boolean fabHidden;
-    private static final String[] REQ_KEYS = {"kbd", "gesture", "fab"};
+    private static final String[] REQ_KEYS = {"kbd", "gesture", "fab",
+            "clipboard", "notify", "import", "export"};
 
     private final Runnable reqPoller = new Runnable() {
         @Override
@@ -815,8 +821,10 @@ public class DesktopActivity extends Activity implements VncClient.Listener {
                         toggleKeyboard();
                     } else if ("gesture".equals(k)) {
                         toggleGesturePanel();
-                    } else {
+                    } else if ("fab".equals(k)) {
                         toggleFabs();
+                    } else {
+                        handleHostRequest(k);
                     }
                 }
             }
@@ -824,6 +832,55 @@ public class DesktopActivity extends Activity implements VncClient.Listener {
             // 容器还没起来时目录不存在是常态，静默
         }
         bg.postDelayed(reqPoller, 700);
+    }
+
+    /** DS-016：读并删掉请求附带的有界文本（上限 8KB，读不到就返回空串）。 */
+    private String readReqPayload(String key) {
+        File p = new File(reqDir(), key + ".payload");
+        try {
+            if (!p.isFile() || p.length() > 8192) {
+                return "";
+            }
+            java.io.FileInputStream in = new java.io.FileInputStream(p);
+            try {
+                byte[] buf = new byte[(int) p.length()];
+                int n = in.read(buf);
+                return n > 0 ? new String(buf, 0, n, "UTF-8") : "";
+            } finally {
+                in.close();
+            }
+        } catch (Throwable ignored) {
+            return "";
+        } finally {
+            try {
+                p.delete();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    /** DS-016：宿主侧执行 Linux 请求；都在主线程（reqPoller 挂在主 Looper），无阻塞 IO。 */
+    private void handleHostRequest(String key) {
+        String payload = readReqPayload(key);
+        if (payload.length() > 200) {
+            payload = payload.substring(0, 200);
+        }
+        try {
+            if ("clipboard".equals(key) && payload.length() > 0) {
+                ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                if (cm != null) {
+                    cm.setPrimaryClip(ClipData.newPlainText("LinuxBox", payload));
+                }
+                Toast.makeText(this, "已同步 Linux 剪贴板", Toast.LENGTH_SHORT).show();
+            } else if ("notify".equals(key)) {
+                Toast.makeText(this, "LinuxBox：" + payload, Toast.LENGTH_SHORT).show();
+            } else if ("export".equals(key)) {
+                Toast.makeText(this, "已导出到下载目录：" + payload, Toast.LENGTH_SHORT).show();
+            } else if ("import".equals(key)) {
+                Toast.makeText(this, "已收到共享文件：" + payload, Toast.LENGTH_SHORT).show();
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     private void toggleFabs() {

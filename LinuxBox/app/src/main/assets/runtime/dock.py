@@ -302,8 +302,10 @@ class Dock(Gtk.Window):
         """GLib 低频定时器：只消费 X11 事件队列，无事件时零子进程。"""
         try:
             CORE.tracker_tick()
-            CORE.layout_tick()   # DS-013：档位变化广播 LAYOUT_CHANGED，不重启会话
-            CORE.action_tick()   # DS-014：消费宿主手势/快捷键动作请求
+            CORE.layout_tick()        # DS-013：档位变化广播 LAYOUT_CHANGED，不重启会话
+            CORE.action_tick()        # DS-014：消费宿主手势/快捷键动作请求
+            CORE.notification_tick()  # DS-015
+            CORE.plugin_tick()        # DS-017
         except Exception:
             log("core tick fail", traceback.format_exc())
         return True

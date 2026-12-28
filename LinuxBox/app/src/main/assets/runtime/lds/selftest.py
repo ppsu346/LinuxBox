@@ -32,6 +32,11 @@ from .controlcenter import ControlCenter, WRITABLE, SECTIONS
 from .layout import ResponsiveLayout, classify, PRESETS
 from .shortcuts import (ShortcutManager, ACTIONS, GESTURES, XFCE_CONFLICTS,
                         DEFAULT_BINDINGS)
+from .notifications import NotificationCenter, MAX_ITEMS
+from .theme import ThemeManager
+from .theme import PRESETS as THEME_PRESETS
+from .plugins import PluginManager
+from .supervisor import DesktopShellSupervisor, COMPONENTS
 
 PASS = []
 FAIL = []
@@ -199,7 +204,7 @@ def test_integration(d, cache_dir):
     eq("hostbridge request whitelist", hb.request("unknown"), False)
     check("hostbridge request", hb.request("kbd") and os.path.isfile(os.path.join(d, "req", "kbd")))
     eq("hostbridge clipboard placeholder", hb.read_clipboard(), None)
-    eq("hostbridge interface", hb.get_host_info()["interface_version"], 1)
+    eq("hostbridge interface", hb.get_host_info()["interface_version"], 2)
     da = DistroAdapter(d)
     check("distro fallback valid", da.flavor() in ("ubuntu", "mint", "cachyos"))
     eq("distro/os-release cachyos", _flavor_from_os_release("ID=cachyos\n"), "cachyos")
@@ -400,7 +405,8 @@ def test_ui_actions(d):
     from . import core as core_mod
     core_mod._instance = None
     c = core_mod.get_core(conf_dir=d)
-    check("ui/scripts map", sorted(UI_SCRIPTS.keys()) == ["controlcenter", "launchpad", "overview"])
+    check("ui/scripts map", sorted(UI_SCRIPTS.keys()) ==
+          ["controlcenter", "launchpad", "notifications", "overview"])
     eq("ui/missing script", c.open_ui("not-a-ui"), None)
     eq("ui/missing asset", c.open_ui("launchpad"), None)   # 临时目录里还没有脚本
     script = os.path.join(d, UI_SCRIPTS["launchpad"])
@@ -604,7 +610,7 @@ def test_control_center(d):
                              lambda name, **kw: seen.append(kw))
     cc = ControlCenter(core)
     eq("cc/sections", len(cc.sections()), len(SECTIONS))
-    eq("cc/writable count", len(WRITABLE), 9)
+    eq("cc/writable count", len(WRITABLE), 10)
     check("cc/items appearance", all("key" in it and "writable" in it
                                      for it in cc.items("appearance")))
     check("cc/read-only info", isinstance(cc.info("about"), dict))
@@ -627,10 +633,17 @@ def test_control_center(d):
         def strategy(self):
             return {"keep": ["xfwm4"]}
 
+        def report(self):
+            return {"components": {}}
+
     core.xfce = FakeXfce()
     r = cc.apply_xfce("xfwm4", "x", 1)
     eq("cc/xfce deferred", r.get("reason"), "deferred")
     check("cc/xfce strategy", r.get("strategy", {}).get("keep") == ["xfwm4"])
+    eq("cc/theme preset write", cc.set("appearance", "preset", "light").get("ok"), True)
+    eq("cc/theme preset reject", cc.set("appearance", "preset", "bogus").get("ok"), False)
+    check("cc/interop info v2", "interface" in cc.info("interop")
+          and "host_network" in cc.info("interop"))
     diag = cc.diagnostics()
     check("cc/diagnostics", diag.get("xfce_deferred") and diag.get("writable") == len(WRITABLE))
 
@@ -659,6 +672,221 @@ def test_launchpad_logic(d, apps_dir):
     eq("launchpad/unpin", cfg.get("dock", "pinned"), ids2)
 
 
+# ---------------- DS-015～DS-018 ----------------
+class _MiniCore(object):
+    """给纯标准库模块用的最小 Core 替身（不装配 X11 / GTK）。"""
+    def __init__(self, conf_dir, config=None):
+        self.conf_dir = conf_dir
+        self.config = config
+        self.events = ev.EventBus()
+
+
+def test_notifications(d):
+    """DS-015：发布、去重、白名单、跨进程同步、有界与过期。"""
+    sd = os.path.join(d, "nc")
+    os.makedirs(sd, exist_ok=True)
+    core = _MiniCore(sd)
+    nc = NotificationCenter(core)
+    seen = []
+    core.events.subscribe(ev.NOTIFICATION_POSTED,
+                          lambda name, **kw: seen.append(kw.get("notification")))
+    it = nc.post("桌面已就绪", "测试正文", source="shell", level="info",
+                 action="launcher")
+    check("nc/post", bool(it) and it["title"] == "桌面已就绪")
+    eq("nc/unread", nc.unread(), 1)
+    eq("nc/dedupe", nc.post("桌面已就绪", "测试正文", source="shell"), None)
+    eq("nc/reject empty title", nc.post("", "x"), None)
+    eq("nc/reject bad level", nc.post("t", level="fatal"), None)
+    eq("nc/reject bad action", nc.post("t", action="rm -rf /"), None)
+    eq("nc/reject bad source", nc.post("t", source="internet"), None)
+    eq("nc/events", len(seen), 1)
+    # 跨进程：另一个实例读到同一份通知文件
+    nc2 = NotificationCenter(core)
+    eq("nc/cross process", len(nc2.recent()), 1)
+    eq("nc/mark read", nc.mark_read(it["id"]), True)
+    eq("nc/unread after read", nc.unread(), 0)
+    eq("nc/dismiss", nc.dismiss(it["id"]), True)
+    eq("nc/empty", len(nc.recent()), 0)
+    # 有界队列
+    for i in range(MAX_ITEMS + 12):
+        nc.post("批量-%d" % i, dedupe=False)
+    eq("nc/bounded", len(nc.recent()), MAX_ITEMS)
+    check("nc/store file", os.path.isfile(os.path.join(sd, "notifications.json")))
+    check("nc/store size bounded",
+          os.path.getsize(os.path.join(sd, "notifications.json")) < 64 * 1024)
+    eq("nc/dismiss all", nc.dismiss_all(), MAX_ITEMS)
+    eq("nc/diagnostics", nc.diagnostics()["max_items"], MAX_ITEMS)
+    # 过期：手工塞一条 ts 很老的项，tick 应清掉
+    old = nc.post("过期项", ttl=10, dedupe=False)
+    nc._items = [x for x in nc._items if x["id"] == old["id"]]
+    nc._items[0]["ts"] = time.time() - 100
+    nc._atomic(nc._items)
+    nc3 = NotificationCenter(core)
+    eq("nc/expire tick", nc3.tick(), True)
+    eq("nc/expired gone", len(nc3.recent()), 0)
+
+
+def test_hostbridge_v2(d, cache_dir):
+    """DS-016：v2 状态、请求负载、剪贴板、文件互通边界与通知。"""
+    import lds.integration.hostbridge as hbm
+    sd = os.path.join(d, "hb2")
+    os.makedirs(sd, exist_ok=True)
+    hb = HostBridgeAdapter(sd, cache_dir=cache_dir)
+    hb.clip_bridge_dir = os.path.join(sd, "clipd")
+    write(os.path.join(cache_dir, "status"),
+          "interface=2\ntimestamp=%d\nbattery=81\ncharging=0\nvolume=55\n"
+          "network=wifi\ndevice=LinuxBox Pad\n" % int(time.time()))
+    st = hb.host_status()
+    check("hb2/status", st.available and st.battery == 81 and not st.charging
+          and st.volume == 55 and st.network == "wifi" and st.device == "LinuxBox Pad")
+    check("hb2/fresh", st.fresh and st.version == 2)
+    info = hb.get_host_info()
+    eq("hb2/interface", info["interface_version"], 2)
+    eq("hb2/host interface", info["host_interface_version"], 2)
+    check("hb2/capabilities", "clipboard" in info["capabilities"]
+          and "notification" in info["capabilities"])
+    check("hb2/timeouts", info["status_timeout"] > 0 and info["request_timeout"] > 0)
+    eq("hb2/unknown request", hb.request("unknown-key"), False)
+    check("hb2/request payload", hb.request("notify", "你好")
+          and open(os.path.join(sd, "req", "notify.payload"), encoding="utf-8").read() == "你好")
+    eq("hb2/reject unknown key", hb.request("rm -rf"), False)
+    # 剪贴板
+    eq("hb2/clipboard empty", hb.read_clipboard(), None)
+    check("hb2/clipboard write", hb.write_clipboard("abc"))
+    check("hb2/clipboard out", open(os.path.join(sd, "clipboard", "out.txt"),
+                                   encoding="utf-8").read() == "abc")
+    check("hb2/clipboard x bridge",
+          os.path.isfile(os.path.join(sd, "clipd", "in.sig")))
+    write(os.path.join(sd, "clipboard", "in.txt"), "来自宿主")
+    eq("hb2/clipboard read", hb.read_clipboard(), "来自宿主")
+    eq("hb2/clipboard empty text", hb.write_clipboard(""), False)
+    check("hb2/send notification", hb.send_notification("宿主提示"))
+    # 文件互通：把白名单根目录临时指向测试目录（不改真实容器语义）
+    old_import, old_export = hbm.IMPORT_ROOTS, hbm.EXPORT_ROOTS
+    hbm.IMPORT_ROOTS, hbm.EXPORT_ROOTS = (sd,), (sd,)
+    try:
+        src = write(os.path.join(sd, "demo.txt"), "hello")
+        r = hb.import_file(src)
+        check("hb2/import", r.get("ok") and r.get("name") == "demo.txt")
+        check("hb2/import signal", os.path.isfile(os.path.join(sd, "req", "import")))
+        eq("hb2/import outside root", hb.import_file("/etc/passwd").get("ok"), False)
+        e = hb.export_file(src)
+        check("hb2/export", e.get("ok") and os.path.isfile(e.get("target", "")))
+        eq("hb2/export outside root", hb.export_file("/definitely/not/here").get("ok"), False)
+    finally:
+        hbm.IMPORT_ROOTS, hbm.EXPORT_ROOTS = old_import, old_export
+    diag = hb.diagnostics()
+    check("hb2/diagnostics", diag["interface_version"] == 2
+          and diag["requests_sent"] >= 4 and diag["clipboard_writes"] == 1)
+
+
+def test_theme(d):
+    """DS-017 ThemeManager：预设、CSS 生成、原子落盘、配置写入与事件。"""
+    td = os.path.join(d, "theme")
+    core = _MiniCore(td, DesktopConfig(td))
+    core.events = ev.EventBus()
+    seen = []
+    core.events.subscribe(ev.THEME_CHANGED, lambda name, **kw: seen.append(kw))
+    tm = ThemeManager(core)
+    eq("theme/default preset", tm.preset(), "dark")
+    check("theme/presets", set(THEME_PRESETS) == {"dark", "light", "contrast"})
+    css = tm.css().decode("utf-8")
+    check("theme/css", "background-color" in css and "#F88825" in css)
+    check("theme/css file", os.path.isfile(os.path.join(td, "theme.css")))
+    eq("theme/set preset", tm.set_preset("light").get("ok"), True)
+    eq("theme/preset changed", tm.preset(), "light")
+    check("theme/css regenerated", b"#F2F4F8" in
+          open(os.path.join(td, "theme.css"), "rb").read())
+    eq("theme/bad preset", tm.set_preset("bogus").get("ok"), False)
+    check("theme/events", len(seen) >= 2)
+    check("theme/diagnostics", tm.diagnostics()["generated"]
+          and tm.diagnostics()["preset"] == "light")
+
+
+def test_plugins(d):
+    """DS-017 PluginManager：清单校验、异常隔离、开关与声明式钩子。"""
+    pd = os.path.join(d, "plug")
+    core = _MiniCore(pd)
+    pm = PluginManager(core)
+    # 合法清单 + 坏清单 + 非法文件名，三者互不影响
+    write(os.path.join(pd, "plugins", "demo.json"),
+          json.dumps({"version": "1.0", "capabilities": ["notification"],
+                      "enabled": True,
+                      "notification": {"title": "插件已加载", "body": "声明式启动钩子",
+                                       "level": "info"}}))
+    write(os.path.join(pd, "plugins", "broken.json"), "{ not json")
+    write(os.path.join(pd, "plugins", "bad name.json"), "{}")
+    write(os.path.join(pd, "plugins", "nocaps.json"),
+          json.dumps({"capabilities": ["execute-anything"]}))
+    pm.reload()
+    eq("plugin/valid count", len(pm.list()), 1)
+    check("plugin/errors isolated", len(pm.errors) >= 3, str(pm.errors))
+    h = pm.hooks("notification")
+    eq("plugin/hook once", len(h), 1)
+    eq("plugin/hook title", h[0]["notification"]["title"], "插件已加载")
+    eq("plugin/hook no repeat", len(pm.hooks("notification")), 0)
+    eq("plugin/disable", pm.set_enabled("demo", False).get("ok"), True)
+    eq("plugin/enabled count", len(pm.enabled()), 0)
+    eq("plugin/enable", pm.set_enabled("demo", True).get("ok"), True)
+    eq("plugin/bad name", pm.set_enabled("../evil", True).get("ok"), False)
+    check("plugin/diagnostics", pm.diagnostics()["count"] == 1
+          and pm.diagnostics()["capabilities"] == ["notification", "status", "theme"])
+
+
+def test_supervisor(d):
+    """DS-018：单组件重启、看门狗互斥、冷却与预算，不触碰 Runtime。"""
+    sd = os.path.join(d, "sup")
+    os.makedirs(sd, exist_ok=True)
+    write(os.path.join(sd, "dock.py"), "# fake dock\n")
+    write(os.path.join(sd, "menubar.py"), "# fake menubar\n")
+
+    class FakeCommands(object):
+        def __init__(self):
+            self.spawns = []
+
+        def available(self, name):
+            return "/usr/bin/python3"
+
+        def spawn(self, argv, env=None, cwd=None):
+            self.spawns.append((list(argv), dict(env or {})))
+            return True, 1234
+
+    fc = FakeCommands()
+    bus = ev.EventBus()
+    seen = []
+    bus.subscribe(ev.SHELL_COMPONENT_RESTARTED, lambda name, **kw: seen.append(kw))
+    sup = DesktopShellSupervisor(sd, commands=fc, events=bus)
+    st = sup.check()
+    check("sup/components", set(st["components"]) == set(COMPONENTS))
+    check("sup/no shell in check", not fc.spawns)
+    fake = dict(st)
+    fake["xvnc_running"] = True
+    fake["startdock_running"] = False
+    fake["components"] = {"dock": {"script": "dock.py", "running": False},
+                          "menubar": {"script": "menubar.py", "running": True}}
+    r = sup.restart("dock", fake)
+    check("sup/restart ok", r.get("ok") and r.get("pid") == 1234)
+    eq("sup/restart argv", fc.spawns[-1][0], ["/usr/bin/python3",
+                                             os.path.join(sd, "dock.py")])
+    check("sup/restart env", fc.spawns[-1][1].get("DISPLAY") == ":1")
+    check("sup/pid file", open(os.path.join(sd, "dock.pid")).read().strip() == "1234")
+    eq("sup/event", len(seen), 1)
+    fake2 = dict(fake)
+    fake2["startdock_running"] = True
+    eq("sup/watchdog mutual exclusion",
+       sup.restart("dock", fake2).get("reason"), "watchdog-active")
+    fake3 = dict(fake)
+    fake3["components"] = {"dock": {"script": "dock.py", "running": True},
+                           "menubar": {"script": "menubar.py", "running": True}}
+    eq("sup/already running",
+       sup.restart("dock", fake3).get("reason"), "already-running")
+    eq("sup/unknown component", sup.restart("xfwm4", fake).get("reason"),
+       "unknown-component")
+    sup.tick()
+    check("sup/tick writes diag", os.path.isfile(os.path.join(sd, "supervisor.json")))
+    check("sup/diagnostics", sup.restart_count == 1 and sup.checks >= 2)
+
+
 def main():
     tmp = tempfile.mkdtemp(prefix="lds-selftest-")
     d = os.path.join(tmp, "conf")
@@ -685,6 +913,11 @@ def main():
         test_layout(d)
         test_shortcuts(d)
         test_launchpad_logic(d, apps_dir)
+        test_notifications(d)
+        test_hostbridge_v2(d, cache_dir)
+        test_theme(d)
+        test_plugins(d)
+        test_supervisor(d)
         # 真机：LDS_SELFTEST_REAL=1 时对真实 .desktop 索引做只读验证（不启动进程）
         if os.environ.get("LDS_SELFTEST_REAL") == "1":
             from . import core as core_mod
@@ -750,6 +983,20 @@ def main():
                       and len(real.shortcuts.bindings()) >= 7)
                 check("real/ui compile incl controlcenter",
                       compiled.get("controlcenter") == "ok", str(compiled))
+                check("real/ui compile incl notifications",
+                      compiled.get("notifications") == "ok", str(compiled))
+                check("real/notifications",
+                      "count" in diag.get("notifications", {})
+                      and diag["notifications"]["max_items"] == 60)
+                check("real/theme", bool(diag.get("themes", {}).get("generated"))
+                      and diag["themes"]["preset"] in ("dark", "light", "contrast"))
+                check("real/plugins", "count" in diag.get("plugins", {}))
+                check("real/hostbridge v2",
+                      diag.get("host_bridge", {}).get("interface_version") == 2)
+                check("real/supervisor diag", isinstance(diag.get("supervisor"), dict))
+                check("real/core all modules ok",
+                      all(v["ok"] for v in diag.get("modules", {}).values()),
+                      str([k for k, v in diag.get("modules", {}).items() if not v["ok"]]))
             else:
                 skip_note = "REAL: 无 .desktop 目录，跳过真实索引检查（非容器环境）\n"
                 diag["real_index_check"] = "skipped: no /usr/share/applications"

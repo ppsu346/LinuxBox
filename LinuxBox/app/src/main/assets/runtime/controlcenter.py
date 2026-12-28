@@ -20,6 +20,7 @@ from gi.repository import Gtk, Gdk, GLib  # noqa: E402
 from lds.core import get_core  # noqa: E402
 from lds import eventbus as lds_ev  # noqa: E402
 from lds.controlcenter import ACCENT_LABELS  # noqa: E402
+from lds.theme import PRESET_LABELS  # noqa: E402
 from lds_ui_common import make_px, write_pid, remove_pid, show_fullscreen  # noqa: E402
 
 CORE = get_core()
@@ -71,6 +72,16 @@ class ControlCenterWindow(Gtk.Window):
         prov.load_from_data(CSS)
         Gtk.StyleContext.add_provider_for_screen(
             self.get_screen(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        # DS-017：主题 CSS 由 ThemeManager 生成，控制中心与通知中心共用同一份视觉语言
+        try:
+            theme = CORE.theme_css() if CORE else b""
+            if theme:
+                tp = Gtk.CssProvider()
+                tp.load_from_data(theme)
+                Gtk.StyleContext.add_provider_for_screen(
+                    self.get_screen(), tp, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        except Exception:
+            log("theme css fail", traceback.format_exc())
 
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=px(12))
         outer.set_margin_start(px(36))
@@ -168,7 +179,33 @@ class ControlCenterWindow(Gtk.Window):
             else:
                 row.pack_end(self._widget(sid, it), False, False, 0)
             self.right.pack_start(row, False, False, 0)
+        # DS-016：互通页给出真实通道的操作入口（全部走 Core，UI 不执行 shell）
+        if sid == "interop":
+            self.right.pack_start(self._interop_actions(), False, False, 0)
         self.right.show_all()
+
+    def _interop_actions(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=px(10))
+        box.set_margin_top(px(12))
+        for label, cb in (("写入剪贴板", self._on_clipboard),
+                          ("发送宿主提示", self._on_host_notify),
+                          ("打开通知中心", self._on_open_notifications)):
+            b = Gtk.Button(label=label)
+            b.get_style_context().add_class("nav")
+            b.connect("clicked", cb)
+            box.pack_start(b, False, False, 0)
+        return box
+
+    def _on_clipboard(self, *_):
+        ok = CORE.clipboard_write("LinuxBox 剪贴板互通测试")
+        self.hint.set_text("已写入剪贴板并请求宿主同步" if ok else "剪贴板通道不可用")
+
+    def _on_host_notify(self, *_):
+        ok = CORE.send_host_notification("LinuxBox ↔ Android 互通测试")
+        self.hint.set_text("宿主提示已发出" if ok else "宿主通道不可用")
+
+    def _on_open_notifications(self, *_):
+        CORE.open_notification_center()
 
     def _widget(self, sid, it):
         typ = it["type"]
@@ -191,7 +228,12 @@ class ControlCenterWindow(Gtk.Window):
             combo = Gtk.ComboBoxText()
             opts = it.get("options") or []
             for o in opts:
-                label = ACCENT_LABELS.get(o, o) if sid == "appearance" and key == "accent" else o
+                if sid == "appearance" and key == "accent":
+                    label = ACCENT_LABELS.get(o, o)
+                elif sid == "appearance" and key == "preset":
+                    label = PRESET_LABELS.get(o, o)
+                else:
+                    label = o
                 combo.append_text(str(label))
             try:
                 combo.set_active(opts.index(val))

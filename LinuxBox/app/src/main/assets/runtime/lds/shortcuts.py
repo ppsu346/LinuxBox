@@ -20,6 +20,7 @@ ACTIONS = {
     "overview": "窗口概览",
     "show-desktop": "显示桌面（最小化所有窗口）",
     "control-center": "控制中心",
+    "notifications": "通知中心",
     "terminal": "打开终端",
     "workspace-next": "下一个工作区",
     "workspace-prev": "上一个工作区",
@@ -51,6 +52,7 @@ DEFAULT_BINDINGS = {
     "Super+Tab": "switch-window",
     "Super+d": "show-desktop",
     "Super+comma": "control-center",
+    "Super+n": "notifications",
     "Alt+Tab": "switch-window",
     "Ctrl+Alt+t": "terminal",
 }
@@ -129,6 +131,8 @@ class ShortcutManager(object):
                 ok = c.open_overview() is not None
             elif action == "control-center":
                 ok = c.open_control_center() is not None
+            elif action == "notifications":
+                ok = c.open_notification_center() is not None
             elif action == "terminal":
                 r = c.launch("lb-term")
                 ok = bool(r and r.ok)

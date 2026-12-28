@@ -32,6 +32,8 @@ WRITABLE = {
     ("appearance", "dark"): ("appearance", "bool", None),
     ("appearance", "accent"): ("appearance", "choice",
                                ["", "orange", "blue", "green", "purple"]),
+    ("appearance", "preset"): ("appearance", "choice",
+                               ["dark", "light", "contrast"]),
     ("dock", "icon_size"): ("dock", "int", (24, 96)),
     ("dock", "autohide"): ("dock", "bool", None),
     ("dock", "position"): ("dock", "choice", ["bottom", "left", "right"]),
@@ -109,6 +111,7 @@ class ControlCenter(object):
         return {
             "appearance": [("dark", "深色外观", "bool"),
                            ("accent", "强调色", "choice"),
+                           ("preset", "主题预设", "choice"),
                            ("theme", "GTK 主题（由启动脚本应用）", "read")],
             "dock": [("icon_size", "图标大小", "int"),
                      ("autohide", "自动隐藏", "bool"),
@@ -130,10 +133,16 @@ class ControlCenter(object):
             "linux": [("distro", "发行版", "read"), ("runtime", "运行时", "read"),
                       ("xfwm4", "窗口管理器", "read"), ("session", "会话", "read")],
             "interop": [("clipboard", "剪贴板互通", "read"),
-                        ("files", "文件互通", "read"), ("host", "宿主状态", "read")],
+                        ("files", "文件互通", "read"), ("host", "宿主状态", "read"),
+                        ("interface", "互通接口版本", "read"),
+                        ("host_network", "宿主网络", "read")],
             "about": [("version", "LinuxBox Desktop Shell", "read"),
                       ("schema", "配置版本", "read"), ("distro", "运行环境", "read"),
-                      ("degraded", "降级模块", "read")],
+                      ("degraded", "降级模块", "read"),
+                      ("theme", "当前主题", "read"),
+                      ("plugins", "插件", "read"),
+                      ("supervisor", "壳层监控", "read"),
+                      ("notifications", "通知中心", "read")],
         }.get(section, [])
 
     def info(self, section):
@@ -170,9 +179,14 @@ class ControlCenter(object):
                       "runtime": "proot",
                       "xfwm4": "运行中" if comp.get("xfwm4") else "未运行",
                       "session": str(xfce.get("session_owner") or "—")},
-            "interop": {"clipboard": "DS-016 占位（暂未启用）",
-                        "files": "文件过桥由 Android 侧提供",
-                        "host": "已连接" if host else "未取得宿主状态"},
+            "interop": {"clipboard": "DS-016 双向通道就绪（宿主剪贴板 / X CLIPBOARD）",
+                        "files": "Android 授权共享目录：/root/传入 · /sdcard",
+                        "host": "已连接" if host.get("available") else "未取得宿主状态",
+                        "interface": "v%s（宿主侧 v%s）" %
+                                     (disp.get("interface_version", "—"),
+                                      disp.get("host_interface_version", "—")),
+                        "host_network": str((disp.get("status") or {}).get("network")
+                                            or "未提供")},
             "about": {"version": "v" + c.version,
                       "schema": "v%s" % c.schema_version,
                       "distro": c.distro.flavor() if c.distro else "unknown",
@@ -182,6 +196,21 @@ class ControlCenter(object):
         d = dict(base.get(section, {}))
         if section == "appearance":
             d["theme"] = cfg.get("appearance", "theme") if cfg else "—"
+        if section == "about":
+            tm = getattr(c, "themes", None)
+            pm = getattr(c, "plugins", None)
+            nm = getattr(c, "notifications", None)
+            sup = c.supervisor_diagnostics() if hasattr(c, "supervisor_diagnostics") else {}
+            d["theme"] = ("%s（%s）" % (tm.preset(), tm.accent() or "跟随系统")
+                          if tm else "—")
+            d["plugins"] = ("%d 个已启用 / %d 个清单" %
+                            (len(pm.enabled()), len(pm.list()))) if pm else "—"
+            d["notifications"] = ("%d 条 / 未读 %d" %
+                                  (nm.diagnostics()["count"], nm.unread())) if nm else "—"
+            comps = sup.get("components", {}) if isinstance(sup, dict) else {}
+            d["supervisor"] = ("运行中 · " + ", ".join(
+                "%s=%s" % (k, "正常" if v.get("running") else "缺失")
+                for k, v in comps.items())) if comps else "未启动"
         if section == "dock":
             pinned = cfg.get("dock", "pinned", []) if cfg else []
             d["pinned"] = str(len(pinned) or (len(c.app_registry.default_pinned())

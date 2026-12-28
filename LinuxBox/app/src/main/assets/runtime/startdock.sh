@@ -9,6 +9,7 @@ export GLYCIN_DISABLE_SANDBOX=i-know-the-risks
 cdir=/root/.config/linuxbox
 PIDF=$cdir/dock.pid
 MBF=$cdir/menubar.pid
+SUPF=$cdir/supervisor.pid
 
 # DS-007：lds 包由 Installer.ensureDock 铺进来；缺失时不要杀掉 xfce4-panel，
 # 否则看门狗会反复拉起一个必然 ImportError 的 Dock（桌面反而没有任务栏）。
@@ -32,7 +33,7 @@ if [ -f "$cdir/lds/selftest.py" ]; then
 fi
 
 pkill -x xfce4-panel 2>/dev/null
-for f in "$PIDF" "$MBF"; do
+for f in "$PIDF" "$MBF" "$SUPF"; do
   if [ -f "$f" ]; then
     kill "$(cat "$f")" 2>/dev/null
     rm -f "$f"
@@ -55,6 +56,10 @@ LB_GS=$(cat $cdir/gdk-scale 2>/dev/null)
 export LB_DPI LB_GEOM LB_SYSTEM
 nohup python3 $cdir/menubar.py >/dev/null 2>&1 </dev/null &
 echo $! > "$MBF"
+# DS-018：壳层监控进程（纯标准库，无 GTK），只补起崩溃的 Dock / 顶栏，
+# 与 start-desktop.sh 的 20s 看门狗互斥（监督进程发现 startdock.sh 在跑就不动手）。
+nohup python3 -m lds.supervisor >/dev/null 2>&1 </dev/null &
+echo $! > "$SUPF"
 sleep 4
 tail -6 $cdir/menubar.log 2>/dev/null
 tail -12 $cdir/dock.log
